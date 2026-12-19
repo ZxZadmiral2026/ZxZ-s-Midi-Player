@@ -41,6 +41,11 @@ _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0, "BLOCK must be a multip
 #ifndef XV
 #define XV 320           /* extra voices per key for notes in flight at once (each fades 10 ms after being replaced): about XV/0.021 starts/s per key (15 kHz at 320) */
 #endif
+#ifndef STEAL
+#define STEAL 1          /* which voice a full key gives up: 1 = the one with the least sound still to come, 0 = a fading one, else the oldest */
+#endif
+#define FADE_MIN 48      /* replaced voices fade over 8x the gap since the key's previous start, between FADE_MIN and FADE_MAX samples */
+#define FADE_MAX 480
 #define MERGE_MS 12      /* hold-off after a voice starts on a key, during which new notes kick it instead (each time 0.5x-1.5x of this) */
 #define KMAX 64          /* kicks per key per block; closer than KMIN samples they are summed into one */
 #define KMIN 8
@@ -62,6 +67,7 @@ static struct { double speed; float vol; int minVel, drums, maxLayers; int live[
 static struct {
     tsf *sf; Song *song; double pos; int playing, layers, R, V, vOverride; unsigned tag; float **remain; int nreg; /* per region: share of sample energy still to come, by 1024-sample chunk */
     uint32_t next[128]; float held[128];
+    int hw[128]; /* per key: voices above this index in its range are all idle (scans stop there) */
     KeyRing kr[128]; Slot live[128]; int liveOn[128]; VT *vt; /* vt: one per voice of the pool */
     Kick kb[128][KMAX]; int kn[128]; long long clock; unsigned blk; /* this block's kicks per key; frames rendered so far; block serial */
     int bn; double bpos, bspd, bend; /* song time and speed at the start of the block being built (event offsets are measured from here) */
@@ -92,9 +98,9 @@ static void slotRelease(Slot *s, int at) {
     for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) E.vt[s->v[i]].stop = at;
 }
 /* fade out (10 ms) starting at sample `at` of the block being built: the voice keeps sounding until then, even if it has not started yet */
-static void slotQuickAt(Slot *s, int at) {
+static void slotQuickAt(Slot *s, int at, int fade) {
     s->rel = 1;
-    for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) { VT *t = &E.vt[s->v[i]]; if (t->stop < 0 || at < t->stop) { t->stop = at; t->quick = 1; } }
+    for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) { VT *t = &E.vt[s->v[i]]; if (t->stop < 0 || at < t->stop) { t->stop = at; t->quick = fade; } }
 }
 static void slotQuick(Slot *s) { /* 10 ms fade; a voice that never rendered a sample is simply dropped */
     s->rel = 1;
@@ -131,7 +137,7 @@ static int voiceOn(int key, int vel, float gain, Slot *s, int delay, double adv)
         tsf_voice_lfo_setup(&v->modlfo, rg->delayModLFO, rg->freqModLFO, f->outSampleRate);
         tsf_voice_lfo_setup(&v->viblfo, rg->delayVibLFO, rg->freqVibLFO, f->outSampleRate);
         E.vt[v - f->voices] = (VT){delay, -1, 1, 0, 0, fv * gain, 0};
-        s->v[s->nv++] = (int)(v - f->voices);
+        s->v[s->nv++] = (int)(v - f->voices); if ((int)(v - base) + 1 > E.hw[key]) E.hw[key] = (int)(v - base) + 1;
     }
     return s->nv;
 }
@@ -154,6 +160,7 @@ static void poolSetup(void) {
     if (!nv || !E.vt) { f->voiceNum = 0; return; }
     f->voices = nv; f->voiceNum = (int)n; f->maxVoiceNum = 0; E.V = V;
     for (size_t i = 0; i < n; i++) nv[i].playingPreset = -1;
+    memset(E.hw, 0, sizeof E.hw);
 }
 
 /* ---------- triggering ---------- */
@@ -181,11 +188,17 @@ static float slotLevel(const Slot *s) {
 static int trigger(int key, int vel, float end, int delay, double adv, long long abs) {
     float vn = vel / 127.f, g = 1;
     KeyRing *r = &E.kr[key]; float carry = 0;
-    if (r->n >= E.layers) { /* retire a voice: prefer one already fading, else the oldest. Its remaining energy is not thrown away:
-                               it is added (power sum) to the voice starting now, so a dense stack keeps its level. */
-        int pick = 0; for (int i = 0; i < r->n; i++) if (r->s[(r->head + i) % MAXL].rel) { pick = i; break; }
+    if (r->n >= E.layers) { /* retire a voice. Its remaining energy is not thrown away: it is added (power sum) to the voice
+                               starting now, so a dense stack keeps its level. */
+        int pick = 0;
+        if (STEAL == 1) { /* the voice with the least sound still to come (a fading or quiet one goes before a loud sustained one) */
+            float best = 1e30f; for (int i = 0; i < r->n; i++) { float l = slotLevel(&r->s[(r->head + i) % MAXL]); if (l < best) { best = l; pick = i; } }
+        } else if (STEAL == 0) for (int i = 0; i < r->n; i++) if (r->s[(r->head + i) % MAXL].rel) { pick = i; break; }
         Slot *o = &r->s[(r->head + pick) % MAXL]; carry = slotLevel(o);
-        if (EXACT) slotQuickAt(o, delay); else slotQuick(o); /* exact: the old voice plays on until the new one starts */
+        if (EXACT) { /* the old voice plays on until the new one starts, then fades: quickly if starts are coming fast, so fast repeats do not pile up fading voices */
+            long long gap = abs - r->s[(r->head + r->n - 1) % MAXL].t0; int fade = gap >= FADE_MAX / 8 ? FADE_MAX : gap * 8 < FADE_MIN ? FADE_MIN : (int)gap * 8;
+            slotQuickAt(o, delay, fade);
+        } else slotQuick(o);
         for (int i = pick; i + 1 < r->n; i++) r->s[(r->head + i) % MAXL] = r->s[(r->head + i + 1) % MAXL];
         r->n--;
     }
@@ -300,6 +313,12 @@ static void advance(int n) { /* move the song forward one block and start whatev
 }
 
 /* ---------- voice rendering, keys in parallel ---------- */
+/* fade a voice out over `n` samples (what tsf_voice_endquick does, with a length of our own) */
+static void voiceFade(struct tsf_voice *v, int n) {
+    float s = (n < 24 ? 24 : n) / (float)RATE;
+    v->ampenv.parameters.release = s; tsf_voice_envelope_nextsegment(&v->ampenv, TSF_SEGMENT_SUSTAIN, E.sf->outSampleRate);
+    v->modenv.parameters.release = s; tsf_voice_envelope_nextsegment(&v->modenv, TSF_SEGMENT_SUSTAIN, E.sf->outSampleRate);
+}
 /* A kick on a running voice: its strength is added in power to the voice's level right now, with no new attack. Once the
    envelope has started to decay, the level to add to is the decayed one, so the gain is raised by that much more. */
 static void applyKick(struct tsf_voice *v, VT *t, float a) {
@@ -319,14 +338,14 @@ static void voiceRender(struct tsf_voice *v, VT *t, const Kick *kb, float *out, 
         if (r >= 0 && r < ev) { ev = r; rel = 1; } /* a kick on the release sample goes first */
         if (ev >= n) break;
         if (ev > cur) { tsf_voice_render(E.sf, v, out + cur * 2, ev - cur); cur = ev; if (v->playingPreset == -1) return; }
-        if (rel) { if (q) tsf_voice_endquick(E.sf, v); else tsf_voice_end(E.sf, v); r = -1; } else applyKick(v, t, k[ki++].a);
+        if (rel) { if (q) voiceFade(v, q); else tsf_voice_end(E.sf, v); r = -1; } else applyKick(v, t, k[ki++].a);
     }
     tsf_voice_render(E.sf, v, out + cur * 2, n - cur);
 }
 static void renderKeys(int id, float *out) {
     for (;;) {
         int i = atomic_fetch_add(&E.nextKey, 1); if (i >= E.nact) break;
-        struct tsf_voice *v = E.sf->voices + (size_t)E.act[i] * E.V, *ve = v + E.V;
+        struct tsf_voice *v = E.sf->voices + (size_t)E.act[i] * E.V, *ve = v + E.hw[E.act[i]];
         for (; v != ve; v++) if (v->playingPreset != -1) voiceRender(v, &E.vt[v - E.sf->voices], E.kb[E.act[i]], out, E.nn);
     }
 }
@@ -342,7 +361,8 @@ static void renderVoices(float *o, int n) {
     int total = 0; E.nact = 0; E.nn = n; memset(o, 0, n * 8);
     for (int key = 0; key < 128; key++) {
         const struct tsf_voice *v = E.sf->voices + (size_t)key * E.V; int c = 0;
-        for (int i = 0; i < E.V; i++) c += v[i].playingPreset != -1;
+        int top = 0; for (int i = 0; i < E.hw[key]; i++) if (v[i].playingPreset != -1) { c++; top = i + 1; }
+        E.hw[key] = top;
         if (c) { E.act[E.nact++] = key; total += c; }
     }
     atomic_store(&E.statVoices, total);
