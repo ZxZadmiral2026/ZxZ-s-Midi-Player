@@ -29,24 +29,45 @@ static inline float END(const Note *n) { return n->s.sec + (n->m & DURMAX) * 0.0
 typedef struct { Note **c; float *bmax, *pmax; uint32_t len, nc, ccap; } Key;
 static inline Note *at(const Key *k, uint32_t i) { return &k->c[i / CHUNK][i % CHUNK]; }
 typedef struct { uint32_t tick, usq, order; } Tempo;
+enum { ME_CC = 1, ME_PROG = 2, ME_PITCH = 3, ME_SYS_RESET = 4 };
+typedef struct { /* one decoded channel event (the store below keeps them as bytes) */
+    union { uint32_t tick; float sec; } t;
+    uint32_t order;
+    uint16_t val;
+    uint8_t type, ch, cc, pad;
+} MidiEv;
+typedef struct { uint32_t tick; double sec, spt; } Seg; /* tempo segment: ticks -> seconds */
+/* Seek point in the event stream, one per EV_CKN events, always at the start of a run. */
+typedef struct { size_t off; uint32_t prevTick, tick, idx; float sec; uint8_t run; } EvCk;
+#define EV_CKN 1024
 typedef struct {
     Key k[128]; uint64_t total; int tracks; float length;
-    uint64_t hist[128]; /* notes per effective velocity */
+    uint64_t hist[128]; /* notes per MIDI velocity */
     float *starts; /* all note starts, bucketed counts */
     uint64_t *cum; int ncum; /* notes started before each 10 ms */
+    /* Channel/GM events (CC, Program Change, Pitch Bend, GM/GS/XG Reset), sorted, as a byte stream of tick runs with running status
+       (see the EvW writer below: ~2-4 bytes per event instead of 16). */
+    uint8_t *evb; size_t evlen, nev; EvCk *evck; size_t nevck;
+    Seg *seg; int nseg; /* tempo map kept for turning stream ticks into seconds */
 } Song;
 
-typedef struct { uint64_t at; uint32_t order; uint8_t val; } Cc; /* at = which<<40 | ch<<32 | tick */
-static int cmpCc(const void *a, const void *b) {
-    const Cc *x = a, *y = b;
-    if (x->at != y->at) return x->at < y->at ? -1 : 1;
-    return x->order < y->order ? -1 : x->order > y->order;
+static int isSupportedCC(int cc) {
+    switch (cc) {
+    case 0: case 1: case 6: case 7: case 10: case 11:
+    case 32: case 38: case 39: case 42: case 43:
+    case 64: case 66: case 71: case 74:
+    case 98: case 99: case 100: case 101:
+    case 120: case 121: case 123:
+        return 1;
+    default:
+        return 0;
+    }
 }
-/* channel volume (CC7) or expression (CC11) in force at a tick */
-static int ccAt(const Cc *c, size_t n, int which, int ch, uint32_t tick) {
-    uint64_t base = (uint64_t)which << 40 | (uint64_t)ch << 32, at = base | tick;
-    size_t lo = 0, hi = n; while (lo < hi) { size_t m = (lo + hi) / 2; if (c[m].at <= at) lo = m + 1; else hi = m; }
-    return lo && c[lo - 1].at >= base ? c[lo - 1].val : 127;
+static int isGmResetSysex(const uint8_t *p, uint32_t l) {
+    if (l >= 5 && p[0] == 0x7E && p[1] == 0x7F && p[2] == 0x09 && (p[3] == 0x01 || p[3] == 0x03)) return 1; /* GM1/GM2 On */
+    if (l >= 9 && p[0] == 0x41 && p[2] == 0x42 && p[3] == 0x12 && p[4] == 0x40 && p[5] == 0x00 && p[6] == 0x7F && p[7] == 0x00) return 1; /* GS Reset */
+    if (l >= 8 && p[0] == 0x43 && p[2] == 0x4C && p[3] == 0x00 && p[4] == 0x00 && p[5] == 0x7E && p[6] == 0x00) return 1; /* XG On */
+    return 0;
 }
 static SDL_atomic_t loadPct, loadState; /* 0 idle, 1 loading, 2 done, 3 failed */
 static Song *pending; static char loadPath[4096], loadErr[128], songName[256];
@@ -57,7 +78,7 @@ static void freeSong(Song *s) {
         Key *k = &s->k[i]; for (uint32_t j = 0; j < k->nc; j++) free(k->c[j]);
         free(k->c); free(k->bmax); free(k->pmax);
     }
-    free(s->cum); free(s);
+    free(s->cum); free(s->evb); free(s->evck); free(s->seg); free(s);
 }
 static uint32_t be(const uint8_t *p, int n) { uint32_t v = 0; while (n--) v = v << 8 | *p++; return v; }
 static uint32_t vlq(const uint8_t **p, const uint8_t *end) {
@@ -85,11 +106,148 @@ static int sortKey(Key *k) {
     }
     free(b); return 1;
 }
-typedef struct { uint32_t tick; double sec, spt; } Seg;
 static double toSec(const Seg *g, int n, uint32_t t) {
     int lo = 0, hi = n - 1;
     while (lo < hi) { int m = (lo + hi + 1) / 2; if (g[m].tick <= t) lo = m; else hi = m - 1; }
     return g[lo].sec + (t - g[lo].tick) * g[lo].spt;
+}
+/* ---------- compact event store ----------
+   A stream of runs; a run is all the events that share one tick:
+       run   = varint(dt << 1 | multi)  [varint(count - 2) if multi]  event * count
+       dt    = ticks since the previous run (the first run: since tick 0)
+       event = a MIDI channel message with running status:  0xB0|ch cc val  /  0xC0|ch prog  /  0xE0|ch lsb msb
+               (the status byte is left out when it equals the previous channel event's), or one 0xFF byte for a GM/GS/XG reset
+   Tracks are written one by one (their ticks already ascend), then merged by (tick, track), which is the order the old sort gave. */
+typedef struct {
+    uint8_t *b; size_t len, cap; uint32_t n, lastTick; uint8_t run;
+    uint8_t *pend; size_t plen, pcap; uint32_t pn, ptick; uint8_t phave, prun0; /* the run being collected */
+    EvCk *ck; size_t nck, cck; int bad;
+} EvW;
+static void putv(uint8_t **p, uint64_t v) { while (v >= 128) { *(*p)++ = (uint8_t)(v | 128); v >>= 7; } *(*p)++ = (uint8_t)v; }
+static uint64_t getv(const uint8_t **p, const uint8_t *e) {
+    uint64_t v = 0; int s = 0;
+    while (*p < e) { uint8_t b = *(*p)++; v |= (uint64_t)(b & 127) << s; if (!(b & 128) || (s += 7) > 63) break; }
+    return v;
+}
+static int evGrow(uint8_t **b, size_t *cap, size_t need) {
+    if (need <= *cap) return 1;
+    size_t c = *cap ? *cap : 256; while (c < need) c *= 2;
+    uint8_t *x = realloc(*b, c); if (!x) return 0; *b = x; *cap = c; return 1;
+}
+static void evwFlush(EvW *w) {
+    if (!w->phave) return; w->phave = 0;
+    if (w->n >= (uint32_t)(w->nck + 1) * EV_CKN) { /* seek point at this run */
+        if (w->nck == w->cck) { size_t c = w->cck ? w->cck * 2 : 64; EvCk *x = realloc(w->ck, c * sizeof *x); if (!x) { w->bad = 1; return; } w->ck = x; w->cck = c; }
+        w->ck[w->nck++] = (EvCk){w->len, w->lastTick, w->ptick, w->n, 0, w->prun0};
+    }
+    if (!evGrow(&w->b, &w->cap, w->len + w->plen + 16)) { w->bad = 1; return; }
+    uint8_t *p = w->b + w->len; int multi = w->pn > 1;
+    putv(&p, (uint64_t)(w->ptick - w->lastTick) << 1 | (uint64_t)multi);
+    if (multi) putv(&p, w->pn - 2);
+    memcpy(p, w->pend, w->plen); p += w->plen; w->len = (size_t)(p - w->b);
+    w->lastTick = w->ptick; w->n += w->pn;
+}
+static void evwAdd(EvW *w, uint32_t tick, int type, int ch, int cc, int val) {
+    if (w->bad) return;
+    if (w->phave && tick != w->ptick) evwFlush(w);
+    if (!w->phave) { w->phave = 1; w->ptick = tick; w->pn = 0; w->plen = 0; w->prun0 = w->run; }
+    if (!evGrow(&w->pend, &w->pcap, w->plen + 4)) { w->bad = 1; return; }
+    uint8_t *p = w->pend + w->plen;
+    if (type == ME_SYS_RESET) *p++ = 0xFF;
+    else {
+        uint8_t st = type == ME_CC ? 0xB0 | ch : type == ME_PROG ? 0xC0 | ch : 0xE0 | ch;
+        if (st != w->run) { *p++ = st; w->run = st; }
+        if (type == ME_CC) { *p++ = (uint8_t)cc; *p++ = (uint8_t)(val & 127); }
+        else if (type == ME_PROG) *p++ = (uint8_t)(val & 127);
+        else { *p++ = (uint8_t)(val & 127); *p++ = (uint8_t)(val >> 7 & 127); }
+    }
+    w->plen = (size_t)(p - w->pend); w->pn++;
+}
+static int evwDone(EvW *w) { /* flush and give back the slack */
+    evwFlush(w); free(w->pend); w->pend = NULL; w->pcap = 0;
+    if (w->bad) return 0;
+    if (w->len && w->len < w->cap) { uint8_t *x = realloc(w->b, w->len); if (x) { w->b = x; w->cap = w->len; } }
+    return 1;
+}
+typedef struct { const uint8_t *p, *e; uint32_t tick, left, idx; uint8_t run; int si; } EvR; /* reader; tick = tick of the current run */
+static int evrNext(EvR *r, uint32_t *tick, int *type, int *ch, int *cc, int *val) {
+    if (!r->left) {
+        if (r->p >= r->e) return 0;
+        uint64_t v = getv(&r->p, r->e); r->tick += (uint32_t)(v >> 1); r->left = (v & 1) ? (uint32_t)getv(&r->p, r->e) + 2 : 1;
+    }
+    r->left--; r->idx++; *tick = r->tick;
+    if (r->p >= r->e) return 0;
+    uint8_t b = *r->p;
+    if (b == 0xFF) { r->p++; *type = ME_SYS_RESET; *ch = *cc = *val = 0; return 1; }
+    if (b & 128) { r->p++; r->run = b; }
+    int st = r->run; *ch = st & 15; *cc = 0;
+    if (r->e - r->p < ((st & 0xF0) == 0xC0 ? 1 : (st & 0xF0) == 0xB0 ? 2 : 2)) return 0;
+    switch (st & 0xF0) {
+    case 0xB0: *type = ME_CC; *cc = r->p[0]; *val = r->p[1]; r->p += 2; break;
+    case 0xC0: *type = ME_PROG; *val = r->p[0]; r->p++; break;
+    default: *type = ME_PITCH; *val = r->p[0] | (r->p[1] << 7); r->p += 2; break;
+    }
+    return 1;
+}
+static int segFor(const Seg *g, int n, uint32_t t) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) { int m = (lo + hi + 1) / 2; if (g[m].tick <= t) lo = m; else hi = m - 1; }
+    return lo;
+}
+/* next event as the player uses it, with its time in seconds (same arithmetic as toSec) */
+static int evrMidi(EvR *r, const Seg *g, int ng, MidiEv *out) {
+    uint32_t tick; int type, ch, cc, val;
+    if (!evrNext(r, &tick, &type, &ch, &cc, &val)) return 0;
+    while (r->si + 1 < ng && g[r->si + 1].tick <= tick) r->si++;
+    out->t.sec = (float)(g[r->si].sec + (tick - g[r->si].tick) * g[r->si].spt);
+    out->order = r->idx - 1; out->val = (uint16_t)val; out->type = (uint8_t)type; out->ch = (uint8_t)ch; out->cc = (uint8_t)cc; out->pad = 0;
+    return 1;
+}
+static EvR evrOpen(const Song *s) { return (EvR){s->evb, s->evb + s->evlen, 0, 0, 0, 0, 0}; }
+/* reader positioned at the last seek point whose time is before t (never later than the first event at or after t) */
+static EvR evrNear(const Song *s, float t) {
+    size_t lo = 0, hi = s->nevck;
+    while (lo < hi) { size_t m = lo + (hi - lo) / 2; if (s->evck[m].sec < t) lo = m + 1; else hi = m; }
+    if (!lo) return evrOpen(s);
+    const EvCk *c = &s->evck[lo - 1];
+    return (EvR){s->evb + c->off, s->evb + s->evlen, c->prevTick, 0, c->idx, c->run, segFor(s->seg, s->nseg, c->prevTick)};
+}
+/* merge the per-track streams: by tick, then track */
+typedef struct { EvR r; uint32_t tick; int type, ch, cc, val, alive; } EvSrc;
+static int evLess(const EvSrc *s, int a, int b) { return s[a].tick != s[b].tick ? s[a].tick < s[b].tick : a < b; }
+static int evMerge(EvW *out, EvW *src, size_t ns) {
+    EvSrc *s = calloc(ns, sizeof *s); int *h = malloc(ns * sizeof *h); size_t hn = 0;
+    if (!s || !h) { free(s); free(h); return 0; }
+    for (size_t i = 0; i < ns; i++) {
+        s[i].r = (EvR){src[i].b, src[i].b + src[i].len, 0, 0, 0, 0, 0};
+        if (evrNext(&s[i].r, &s[i].tick, &s[i].type, &s[i].ch, &s[i].cc, &s[i].val)) h[hn++] = (int)i;
+    }
+    #define SIFT(i0) { size_t i = (i0); for (;;) { size_t c = 2 * i + 1; if (c >= hn) break; if (c + 1 < hn && evLess(s, h[c + 1], h[c])) c++; if (!evLess(s, h[c], h[i])) break; int t = h[c]; h[c] = h[i]; h[i] = t; i = c; } }
+    for (size_t i = hn / 2; i-- > 0;) SIFT(i);
+    while (hn) {
+        int i = h[0];
+        evwAdd(out, s[i].tick, s[i].type, s[i].ch, s[i].cc, s[i].val);
+        if (!evrNext(&s[i].r, &s[i].tick, &s[i].type, &s[i].ch, &s[i].cc, &s[i].val)) h[0] = h[--hn];
+        SIFT(0);
+        if (out->bad) break;
+    }
+    free(s); free(h); return !out->bad;
+}
+/* finish: per-track streams -> the song's single stream */
+static int evFinish(Song *s, EvW *tws, size_t ntws, const Seg *g, int ng) {
+    EvW out = tws && ntws == 1 ? tws[0] : (EvW){0};
+    if (ntws > 1) {
+        int ok = evMerge(&out, tws, ntws) && evwDone(&out);
+        for (size_t i = 0; i < ntws; i++) { free(tws[i].b); free(tws[i].ck); }
+        if (!ok) { free(out.b); free(out.ck); free(out.pend); return 0; }
+    }
+    if (ntws) {
+        s->evb = out.b; s->evlen = out.len; s->nev = out.n; s->evck = out.ck; s->nevck = out.nck;
+        for (size_t i = 0; i < out.nck; i++) s->evck[i].sec = (float)toSec(g, ng, s->evck[i].tick);
+        if (out.nck && out.nck < out.cck) { EvCk *x = realloc(s->evck, out.nck * sizeof *x); if (x) s->evck = x; }
+        if (!out.nck) { free(s->evck); s->evck = NULL; }
+    }
+    return 1;
 }
 /* notes waiting for their note-off, oldest first */
 typedef struct { uint32_t *v, head, len, cap; } Queue;
@@ -121,7 +279,7 @@ static int parse(SDL_RWops *f, Song *s) {
     Tempo *tm = NULL; size_t ntm = 0, ctm = 0;
     Queue (*open)[128] = calloc(16, sizeof *open);
     int ok = 0, trk = 0;
-    Cc *cc = NULL; size_t ncc = 0, ccc = 0;
+    EvW tw = {0}, *tws = NULL; size_t ntws = 0, ctws = 0; /* the current track's events, and the finished tracks' */
     if (!open) goto oom;
     while (pos + 8 <= size) {
         if (SDL_RWseek(f, pos, RW_SEEK_SET) < 0 || !readAll(f, h, 8)) break;
@@ -148,17 +306,27 @@ static int parse(SDL_RWops *f, Song *s) {
                 p += l; if (type == 0x2F) break;
                 continue;
             }
-            if (st == 0xF0 || st == 0xF7) { uint32_t l = vlq(&p, te); if (l > (uint32_t)(te - p)) break; p += l; continue; }
+            if (st == 0xF0 || st == 0xF7) {
+                uint32_t l = vlq(&p, te); if (l > (uint32_t)(te - p)) break;
+                if (st == 0xF0 && isGmResetSysex(p, l)) {
+                    evwAdd(&tw, tick, ME_SYS_RESET, 0, 0, 0);
+                }
+                p += l; continue;
+            }
             if (st < 0x80 || st >= 0xF0) break;
             run = st;
             int type = st & 0xF0, ch = st & 15, n = (type == 0xC0 || type == 0xD0) ? 1 : 2;
             if (te - p < n) break;
-            int key = p[0] & 127, vel = n == 2 ? p[1] & 127 : 0; p += n;
-            if (type == 0xB0 && (key == 7 || key == 11)) {
-                if (ncc == ccc) { ccc = ccc ? ccc * 2 : 1024; Cc *x = realloc(cc, ccc * sizeof *cc); if (!x) goto oom; cc = x; }
-                cc[ncc] = (Cc){(uint64_t)(key == 11) << 40 | (uint64_t)ch << 32 | tick, (uint32_t)ncc, (uint8_t)vel}; ncc++;
+            int d1 = p[0] & 127, d2 = n == 2 ? p[1] & 127 : 0; p += n;
+            if (type == 0xB0 && isSupportedCC(d1)) {
+                evwAdd(&tw, tick, ME_CC, ch, d1, d2);
+            } else if (type == 0xC0) {
+                evwAdd(&tw, tick, ME_PROG, ch, 0, d1);
+            } else if (type == 0xE0) {
+                evwAdd(&tw, tick, ME_PITCH, ch, 0, d1 | (d2 << 7));
             }
             if (type != 0x80 && type != 0x90) continue;
+            int key = d1, vel = d2;
             Key *k = &s->k[key];
             if (type == 0x90 && vel) {
                 if (k->len == k->nc * CHUNK) {
@@ -173,6 +341,12 @@ static int parse(SDL_RWops *f, Song *s) {
         }
         for (int ch = 0; ch < 16; ch++) for (int key = 0; key < 128; key++)
             while (open[ch][key].len) closeNote(&s->k[key], &open[ch][key], tick);
+        if (tw.bad) goto oom;
+        if (tw.phave || tw.n) { /* this track had events: finish its stream and keep it for the merge */
+            if (!evwDone(&tw)) goto oom;
+            if (ntws == ctws) { ctws = ctws ? ctws * 2 : 8; EvW *x = realloc(tws, ctws * sizeof *x); if (!x) goto oom; tws = x; }
+            tws[ntws++] = tw; tw = (EvW){0};
+        }
         trk++;
     }
     s->tracks = trk;
@@ -190,7 +364,8 @@ static int parse(SDL_RWops *f, Song *s) {
             else g[ng++] = (Seg){tm[i].tick, sec, tm[i].usq * 1e-6 / div};
         }
     }
-    if (ncc) qsort(cc, ncc, sizeof *cc, cmpCc);
+    if (!evFinish(s, tws, ntws, g, ng)) { free(g); goto oom; }
+    free(tws); tws = NULL; ntws = 0;
     for (int key = 0; key < 128; key++) {
         Key *k = &s->k[key]; SDL_AtomicSet(&loadPct, 80 + key * 20 / 128);
         if (!k->len) continue;
@@ -200,7 +375,6 @@ static int parse(SDL_RWops *f, Song *s) {
         for (uint32_t i = 0; i < k->len; i++) {
             Note *n = at(k, i);
             uint32_t tick = n->s.tick, dur = n->m & DURMAX; int vel = VEL(n);
-            if (ncc) vel = vel * ccAt(cc, ncc, 0, CH(n), tick) * ccAt(cc, ncc, 1, CH(n), tick) / 16129;
             s->hist[vel]++;
             double a = toSec(g, ng, tick), ms = (toSec(g, ng, tick + dur) - a) * 1000;
             uint32_t d = ms >= DURMAX ? DURMAX : (uint32_t)(ms + 0.5); if (!d && dur) d = 1;
@@ -212,7 +386,7 @@ static int parse(SDL_RWops *f, Song *s) {
         }
         if (m > s->length) s->length = m;
     }
-    free(g);
+    s->seg = g; s->nseg = ng; /* kept: the event stream turns its ticks into seconds with it */
     s->ncum = (int)(s->length * 100) + 2;
     if (!(s->cum = calloc(s->ncum, sizeof *s->cum))) goto oom;
     for (int key = 0; key < 128; key++) for (uint32_t i = 0; i < s->k[key].len; i++) {
@@ -221,7 +395,7 @@ static int parse(SDL_RWops *f, Song *s) {
     for (int i = 1; i < s->ncum; i++) s->cum[i] += s->cum[i - 1];
     ok = 1; goto done;
 oom: strcpy(loadErr, "Out of memory");
-done: free(buf); free(cc); free(tm); if (open) for (int i = 0; i < 16 * 128; i++) free(((Queue *)open)[i].v); free(open); return ok;
+done: free(buf); free(tw.b); free(tw.pend); free(tw.ck); for (size_t i = 0; i < ntws; i++) { free(tws[i].b); free(tws[i].ck); } free(tws); free(tm); if (open) for (int i = 0; i < 16 * 128; i++) free(((Queue *)open)[i].v); free(open); return ok;
 }
 static int loader(void *arg) {
     (void)arg;
@@ -393,11 +567,11 @@ static void commas(uint64_t v, char *out) {
 static char vbuf[8]; static int editing, fresh;
 static void editBegin(void) { snprintf(vbuf, sizeof vbuf, "%d", A.maxLayers); editing = fresh = 1; SDL_StartTextInput(); }
 static void editEnd(int commit) {
-    if (commit && vbuf[0]) { int v = atoi(vbuf); v = v < 1 ? 1 : v > 64 ? 64 : v; audioSetLayers(v); }
+    if (commit && vbuf[0]) { int v = atoi(vbuf); v = v < 1 ? 1 : v > MAXL ? MAXL : v; audioSetLayers(v); }
     editing = 0; SDL_StopTextInput();
 }
 static void editType(const char *s) {
-    for (; *s; s++) if (*s >= '0' && *s <= '9') { if (fresh) { vbuf[0] = 0; fresh = 0; } size_t n = strlen(vbuf); if (n < 2) { vbuf[n] = *s; vbuf[n + 1] = 0; } }
+    for (; *s; s++) if (*s >= '0' && *s <= '9') { if (fresh) { vbuf[0] = 0; fresh = 0; } size_t n = strlen(vbuf); if (n < 4) { vbuf[n] = *s; vbuf[n + 1] = 0; } }
 }
 
 int main(int argc, char **argv) {
