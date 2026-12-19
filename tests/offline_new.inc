@@ -21,13 +21,13 @@ static int offline(int argc, char **argv) {
     float *pcmf = malloc((size_t)total * 8 + BLOCK * 8); double worst = 0, sum = 0, acc8 = 0; float peak = 0; long over = 0; int nb = 0;
     while (done < total) {
         Uint64 a = SDL_GetPerformanceCounter();
-        if (!ref) { renderBlock(buf); }
+        if (!ref) { renderBlock(buf, BLOCK); }
         else { /* exact: one voice per note, released at its own end */
             double t1 = E.pos + BLOCK * A.speed / RATE;
             for (int key = 0; key < 128; key++) { Key *k = &E.song->k[key];
                 for (uint32_t i = E.next[key]; i < k->len && at(k, i)->s.sec < t1; i++, E.next[key]++) { Note *q = at(k, i); int v = VEL(q);
-                    if (v <= A.minVel || CH(q) == 9) continue; RefEv e = {END(q), key}; if (voiceOn(key, v, 1.f, &e.s)) rpush(e); } }
-            while (nrh && rh[0].end <= t1) { RefEv e = rpop(); slotRelease(&e.s); }
+                    if (v <= A.minVel || CH(q) == 9) continue; RefEv e = {END(q), key}; if (voiceOn(key, v, 1.f, &e.s, 0)) rpush(e); } }
+            while (nrh && rh[0].end <= t1) { RefEv e = rpop(); slotRelease(&e.s, 0); }
             E.pos = t1; renderVoices(buf, BLOCK); finish(buf, BLOCK);
         }
         double ms = (double)(SDL_GetPerformanceCounter() - a) * 1000 / fq; sum += ms; acc8 += ms; if (ms > worst) worst = ms;
