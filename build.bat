@@ -1,4 +1,8 @@
 @echo off
+rem Native Windows build. Easiest: install MSYS2 (msys2.org), then in its MINGW64 shell run:
+rem   pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-SDL2 make   and   make
+rem This script does the same thing if gcc, pkg-config and SDL2 are already on PATH.
 cd /d "%~dp0"
-python -m ziglang cc -target x86_64-windows-gnu -O3 -s main.c -o APlusMidiPlayer.exe -ISDL2-2.30.11/x86_64-w64-mingw32/include/SDL2 -Dmain=SDL_main SDL2-2.30.11/x86_64-w64-mingw32/lib/libSDL2main.a SDL2-2.30.11/x86_64-w64-mingw32/lib/libSDL2.a -Wl,--subsystem,windows -lmingw32 -lm -ldinput8 -ldxguid -ldxerr8 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lshell32 -lsetupapi -lversion -luuid -lcomdlg32 -ladvapi32
-if errorlevel 1 (echo Build failed) else (echo Built APlusMidiPlayer.exe)
+for /f "delims=" %%i in ('pkg-config --cflags --libs sdl2') do set SDL=%%i
+gcc -O3 main.c -o APlusMidiPlayer.exe %SDL% -mwindows -lm
+if errorlevel 1 (echo Build failed - see build.bat comments) else (echo Built APlusMidiPlayer.exe)

@@ -418,7 +418,22 @@ static int openDialog(char *out, int size) {
     if (!p) return 0; int ok = fgets(out, size, p) != NULL; pclose(p);
     if (ok) out[strcspn(out, "\n")] = 0; return ok && *out;
 #else
-    (void)out; (void)size; return 0;
+    /* Linux/BSD: use whichever native file picker is installed (all strings are constants) */
+    const char *cmd = NULL;
+    if (system("command -v zenity >/dev/null 2>&1") == 0)
+        cmd = sfMode ? "zenity --file-selection --title='Open a SoundFont' --file-filter='SoundFont | *.sf2 *.SF2' 2>/dev/null"
+                     : "zenity --file-selection --title='Open a MIDI file' --file-filter='MIDI files | *.mid *.midi *.MID *.MIDI' --file-filter='All files | *' 2>/dev/null";
+    else if (system("command -v kdialog >/dev/null 2>&1") == 0)
+        cmd = sfMode ? "kdialog --getopenfilename . '*.sf2 *.SF2|SoundFont' 2>/dev/null"
+                     : "kdialog --getopenfilename . '*.mid *.midi *.MID *.MIDI|MIDI files' 2>/dev/null";
+    if (!cmd) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "No file picker found",
+            "Install zenity or kdialog to use the Open button.\nYou can also drag a file onto the window or pass it on the command line.", NULL);
+        return 0;
+    }
+    FILE *p = popen(cmd, "r");
+    if (!p) return 0; int ok = fgets(out, size, p) != NULL; pclose(p);
+    if (ok) out[strcspn(out, "\n")] = 0; return ok && *out;
 #endif
 }
 static void startLoad(const char *path) {
