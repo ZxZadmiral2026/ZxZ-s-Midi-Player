@@ -34,6 +34,13 @@
 _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0, "BLOCK must be a multiple of GRAIN and divide RINGF");
 #define LA 64            /* limiter lookahead, samples */
 #define GMAX 16.f        /* largest gain a merged stack may add (+24 dB) */
+#ifndef EXACT
+#define EXACT 1          /* 1: every note starts its own voice at its exact (sub-sample) time; the hold-off merge below is only the fallback
+                            when a key runs out of voices. 0: old behaviour, fast repeats become kicks. */
+#endif
+#ifndef XV
+#define XV 320           /* extra voices per key for notes in flight at once (each fades 10 ms after being replaced): about XV/0.021 starts/s per key (15 kHz at 320) */
+#endif
 #define MERGE_MS 12      /* hold-off after a voice starts on a key, during which new notes kick it instead (each time 0.5x-1.5x of this) */
 #define KMAX 64          /* kicks per key per block; closer than KMIN samples they are summed into one */
 #define KMIN 8
@@ -43,7 +50,7 @@ _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0, "BLOCK must be a multip
 typedef struct { int v[MAXR], nv; unsigned tag; float end, amp; int rel; long long t0; int win, kblk, kfirst, kcount; } Slot; /* one voice group; t0/win: start (sample clock) and hold-off; k*: this block's kicks */
 typedef struct { int off; float a; } Kick; /* a note landing on a running voice: sample in the block, strength */
 typedef struct { Slot s[MAXL]; int head, n; } KeyRing;                          /* oldest first */
-typedef struct { int start, stop, fresh, kfirst, kcount; float scale; } VT; /* scale: the voice's present strength (velocity x gain) */
+typedef struct { int start, stop, fresh, kfirst, kcount; float scale; int quick; } VT; /* scale: the voice's present strength (velocity x gain) */
 /* VT: */ /* per voice, this block: samples to wait before it starts, sample to release at (-1 none), not rendered yet */
 typedef struct { int type, a, b; double d; void *p; SDL_sem *ack; } Cmd;
 enum { C_SEEK, C_PLAY, C_SONG, C_SF, C_POOL, C_STRIKE };
@@ -84,6 +91,11 @@ static void slotRelease(Slot *s, int at) {
     if (s->rel) return; s->rel = 1;
     for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) E.vt[s->v[i]].stop = at;
 }
+/* fade out (10 ms) starting at sample `at` of the block being built: the voice keeps sounding until then, even if it has not started yet */
+static void slotQuickAt(Slot *s, int at) {
+    s->rel = 1;
+    for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) { VT *t = &E.vt[s->v[i]]; if (t->stop < 0 || at < t->stop) { t->stop = at; t->quick = 1; } }
+}
 static void slotQuick(Slot *s) { /* 10 ms fade; a voice that never rendered a sample is simply dropped */
     s->rel = 1;
     for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) {
@@ -91,7 +103,7 @@ static void slotQuick(Slot *s) { /* 10 ms fade; a voice that never rendered a sa
     }
 }
 /* start every region of preset 0 that matches key+velocity, inside this key's own voice range */
-static int voiceOn(int key, int vel, float gain, Slot *s, int delay) {
+static int voiceOn(int key, int vel, float gain, Slot *s, int delay, double adv) { /* adv: samples the note should already have played at sample `delay` (sub-sample start) */
     tsf *f = E.sf; s->nv = 0; s->rel = 0; s->tag = ++E.tag;
     if (!f || f->presetNum < 1 || !E.V) return 0;
     struct tsf_preset *pr = &f->presets[0]; struct tsf_region *rg = pr->regions, *re = rg + pr->regionNum;
@@ -107,6 +119,7 @@ static int voiceOn(int key, int vel, float gain, Slot *s, int delay) {
         tsf_voice_calcpitchratio(v, 0, f->outSampleRate);
         v->panFactorLeft = TSF_SQRTF(0.5f - rg->pan); v->panFactorRight = TSF_SQRTF(0.5f + rg->pan);
         v->sourceSamplePosition = rg->offset;
+        if (adv > 0) v->sourceSamplePosition += adv * tsf_timecents2Secsd(v->pitchInputTimecents) * v->pitchOutputFactor;
         TSF_BOOL doLoop = (rg->loop_mode != TSF_LOOPMODE_NONE && rg->loop_start < rg->loop_end);
         v->loopStart = doLoop ? rg->loop_start : 0; v->loopEnd = doLoop ? rg->loop_end : 0;
         tsf_voice_envelope_setup(&v->ampenv, &rg->ampenv, key, (short)vel, TSF_TRUE, f->outSampleRate);
@@ -117,7 +130,7 @@ static int voiceOn(int key, int vel, float gain, Slot *s, int delay) {
         if (v->lowpass.active) tsf_voice_lowpass_setup(&v->lowpass, fc);
         tsf_voice_lfo_setup(&v->modlfo, rg->delayModLFO, rg->freqModLFO, f->outSampleRate);
         tsf_voice_lfo_setup(&v->viblfo, rg->delayVibLFO, rg->freqVibLFO, f->outSampleRate);
-        E.vt[v - f->voices] = (VT){delay, -1, 1, 0, 0, fv * gain};
+        E.vt[v - f->voices] = (VT){delay, -1, 1, 0, 0, fv * gain, 0};
         s->v[s->nv++] = (int)(v - f->voices);
     }
     return s->nv;
@@ -135,7 +148,7 @@ static void poolSetup(void) {
         for (int k = g->lokey; k <= g->hikey && k < 128; k++) for (int v = g->lovel; v <= g->hivel && v < 128; v++) cnt[k][v]++;
     }
     int R = 1; for (int k = 0; k < 128; k++) for (int v = 0; v < 128; v++) if (cnt[k][v] > R) R = cnt[k][v];
-    E.R = R > MAXR ? MAXR : R; int V = E.vOverride ? E.vOverride : (L + 4) * E.R + E.R; /* L slots + a few fading retired ones + the live key */
+    E.R = R > MAXR ? MAXR : R; int V = E.vOverride ? E.vOverride : (L + 4 + (EXACT ? XV : 0)) * E.R + E.R; /* L slots + a few fading retired ones + the live key */
     size_t n = 128 * (size_t)V; struct tsf_voice *nv = realloc(f->voices, n * sizeof *nv);
     free(E.vt); E.vt = calloc(n, sizeof *E.vt); /* NULL after a failed realloc leaves the engine silent */
     if (!nv || !E.vt) { f->voiceNum = 0; return; }
@@ -165,25 +178,27 @@ static float slotLevel(const Slot *s) {
     return 0;
 }
 /* start a voice for one note at sample `delay` (abs: its place on the sample clock) */
-static void trigger(int key, int vel, float end, int delay, long long abs) {
+static int trigger(int key, int vel, float end, int delay, double adv, long long abs) {
     float vn = vel / 127.f, g = 1;
     KeyRing *r = &E.kr[key]; float carry = 0;
     if (r->n >= E.layers) { /* retire a voice: prefer one already fading, else the oldest. Its remaining energy is not thrown away:
                                it is added (power sum) to the voice starting now, so a dense stack keeps its level. */
         int pick = 0; for (int i = 0; i < r->n; i++) if (r->s[(r->head + i) % MAXL].rel) { pick = i; break; }
-        Slot *o = &r->s[(r->head + pick) % MAXL]; carry = slotLevel(o); slotQuick(o);
+        Slot *o = &r->s[(r->head + pick) % MAXL]; carry = slotLevel(o);
+        if (EXACT) slotQuickAt(o, delay); else slotQuick(o); /* exact: the old voice plays on until the new one starts */
         for (int i = pick; i + 1 < r->n; i++) r->s[(r->head + i) % MAXL] = r->s[(r->head + i + 1) % MAXL];
         r->n--;
     }
     float a = vn * g; a = sqrtf(a * a + carry * carry); g = a / vn; if (g > GMAX) g = GMAX;
     unsigned h = (unsigned)abs * 2654435761u ^ (unsigned)key * 40503u; h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; /* hold-off from a hash of when and where, so it does not depend on block size */
     Slot s; s.end = end; s.amp = vn * g; s.t0 = abs; s.win = (int)(MERGE_MS * RATE / 1000 * (0.5 + (h & 1023) / 1024.0)); s.kblk = -1; s.kfirst = s.kcount = 0;
-    if (!voiceOn(key, vel, g, &s, delay) && r->n) { /* range exhausted by fading voices: cut the oldest hard and retry once */
+    if (!voiceOn(key, vel, g, &s, delay, adv) && r->n && !EXACT) { /* range exhausted by fading voices: cut the oldest hard and retry once */
         Slot *o = &r->s[r->head];
         for (int i = 0; i < o->nv; i++) if (slotValid(o, i)) E.sf->voices[o->v[i]].playingPreset = -1;
-        r->head = (r->head + 1) % MAXL; r->n--; voiceOn(key, vel, g, &s, delay);
+        r->head = (r->head + 1) % MAXL; r->n--; voiceOn(key, vel, g, &s, delay, adv);
     }
     if (s.nv) r->s[(r->head + r->n++) % MAXL] = s;
+    return s.nv;
 }
 /* sample (0..BLOCK-1) of the block being built at which song time `sec` falls */
 static inline int offsetOf(double sec) { /* nearest sample, so a time exactly on a sample can't land one off at another block size */
@@ -201,7 +216,7 @@ static void tend(int key, double t, int all) {
 }
 static void strikeNow(int key, int on) {
     E.liveOn[key] = on;
-    if (on) { E.amp[key] = 0.18f; if (E.sf) { if (E.live[key].nv) slotQuick(&E.live[key]); voiceOn(key, 102, 1, &E.live[key], 0); } }
+    if (on) { E.amp[key] = 0.18f; if (E.sf) { if (E.live[key].nv) slotQuick(&E.live[key]); voiceOn(key, 102, 1, &E.live[key], 0, 0); } }
     else if (E.sf && E.live[key].nv) slotRelease(&E.live[key], 0);
 }
 
@@ -229,7 +244,8 @@ static void kick(int key, Slot *s, int off, float a) {
     for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) { VT *t = &E.vt[s->v[i]]; t->kfirst = s->kfirst; t->kcount = s->kcount; }
 }
 /* One note start on a key, at sample `off` of this block. */
-static void event(int key, int vel, float end, int off) {
+static void event(int key, int vel, float end, double o) {
+    int off = o <= 0 ? 0 : o >= E.bn ? E.bn - 1 : (int)(o + 0.5); /* nearest sample: for kicks */
     if (end > E.held[key]) E.held[key] = end;
     if (!E.sf) { /* built-in synth: every note is a kick */
         int n = E.kn[key]; Kick *k = E.kb[key]; float vn = vel / 127.f, a = 0.18f * vn * vn;
@@ -238,11 +254,17 @@ static void event(int key, int vel, float end, int off) {
     }
     long long abs = E.clock + off; KeyRing *r = &E.kr[key];
     Slot *last = r->n ? &r->s[(r->head + r->n - 1) % MAXL] : NULL;
-    if (last && !last->rel && abs - last->t0 < last->win && slotAlive(last)) { /* inside the hold-off: add to the running voice */
+    if (!EXACT && last && !last->rel && abs - last->t0 < last->win && slotAlive(last)) { /* inside the hold-off: add to the running voice */
         if (end > last->end) last->end = end;
         kick(key, last, off, vel / 127.f); return;
     }
-    trigger(key, vel, end, off, abs);
+    /* exact start: first whole sample at or after the true time, with the sample already advanced by the fraction in between */
+    int d = o <= 0 ? 0 : (int)ceil(o); if (d > E.bn - 1) d = E.bn - 1;
+    double adv = d - o; if (adv < 0) adv = 0;
+    if (!trigger(key, vel, end, d, adv, E.clock + d)) { /* no free voice on this key: fall back to adding to the newest one */
+        last = r->n ? &r->s[(r->head + r->n - 1) % MAXL] : NULL;
+        if (last && !last->rel && slotAlive(last)) { if (end > last->end) last->end = end; kick(key, last, off, vel / 127.f); }
+    }
 }
 /* Walk the notes that start on this key before t1 (events up to here belong to this block) and play them. Past the budget,
    notes are skipped (the picture still shows them all). */
@@ -253,19 +275,19 @@ static void keyEvents(int key, double t1, double *budget) {
         *budget -= 1;
         Note *q = at(k, i); int v = VEL(q);
         if (v <= A.minVel) continue; /* silent: never sounds */
-        int off = offsetOf(q->s.sec);
+        double oo = (q->s.sec - E.bpos) * RATE / E.bspd; int off = offsetOf(q->s.sec);
         if (CH(q) == 9) { /* drums: one noise burst, the loudest in the block, at its first hit */
             if (A.drums) { float d = v / 127.f * 0.1f; if (d > E.drumPend) E.drumPend = d; if (off < E.drumAt) E.drumAt = off; }
             continue;
         }
-        event(key, v, END(q), off);
+        event(key, v, END(q), oo);
     }
     E.next[key] = i;
 }
 static void advance(int n) { /* move the song forward one block and start whatever begins in it */
     E.bpos = E.pos; E.bspd = A.speed; E.drumPend = 0; E.drumAt = BLOCK; E.blk++; memset(E.kn, 0, sizeof E.kn);
     double t1 = E.pos + n * E.bspd / RATE, budget = 15000000.0 * n * E.bspd / RATE; /* 15 million notes per second */
-    double lim = E.bpos + (n - 0.5) * E.bspd / RATE; /* events before this belong to this block (their nearest sample is < n), the rest to the next */
+    double lim = E.bpos + (n - 1) * E.bspd / RATE; /* events before this start (rounded up) inside this block, the rest in the next, at a negative offset */
     E.bend = t1;
     static unsigned rot;
     for (int kk = 0; kk < 128; kk++) {
@@ -287,9 +309,9 @@ static void applyKick(struct tsf_voice *v, VT *t, float a) {
 }
 /* one voice for one block: wait `start` samples, apply its kicks and release at their own samples, run to the end of the block */
 static void voiceRender(struct tsf_voice *v, VT *t, const Kick *kb, float *out, int n) {
-    int cur = t->start, r = t->stop, ki = 0, kc = t->kcount; const Kick *k = kb + t->kfirst;
-    t->fresh = 0; t->start = 0; t->stop = -1; t->kcount = 0;
-    if (cur >= n) { t->start = cur - n; if (r >= 0) t->stop = r > cur ? r - n : cur - n; return; }
+    int cur = t->start, r = t->stop, ki = 0, kc = t->kcount, q = t->quick; const Kick *k = kb + t->kfirst;
+    t->fresh = 0; t->start = 0; t->stop = -1; t->kcount = 0; t->quick = 0;
+    if (cur >= n) { t->start = cur - n; if (r >= 0) { t->stop = r > cur ? r - n : cur - n; t->quick = q; } return; }
     if (r >= 0 && r < cur) r = cur;
     for (;;) {
         int ev = n, rel = 0;
@@ -297,7 +319,7 @@ static void voiceRender(struct tsf_voice *v, VT *t, const Kick *kb, float *out, 
         if (r >= 0 && r < ev) { ev = r; rel = 1; } /* a kick on the release sample goes first */
         if (ev >= n) break;
         if (ev > cur) { tsf_voice_render(E.sf, v, out + cur * 2, ev - cur); cur = ev; if (v->playingPreset == -1) return; }
-        if (rel) { tsf_voice_end(E.sf, v); r = -1; } else applyKick(v, t, k[ki++].a);
+        if (rel) { if (q) tsf_voice_endquick(E.sf, v); else tsf_voice_end(E.sf, v); r = -1; } else applyKick(v, t, k[ki++].a);
     }
     tsf_voice_render(E.sf, v, out + cur * 2, n - cur);
 }

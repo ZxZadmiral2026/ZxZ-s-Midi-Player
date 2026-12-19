@@ -26,7 +26,7 @@ static int offline(int argc, char **argv) {
             double t1 = E.pos + BLOCK * A.speed / RATE;
             for (int key = 0; key < 128; key++) { Key *k = &E.song->k[key];
                 for (uint32_t i = E.next[key]; i < k->len && at(k, i)->s.sec < t1; i++, E.next[key]++) { Note *q = at(k, i); int v = VEL(q);
-                    if (v <= A.minVel || CH(q) == 9) continue; RefEv e = {END(q), key}; if (voiceOn(key, v, 1.f, &e.s, 0)) rpush(e); } }
+                    if (v <= A.minVel || CH(q) == 9) continue; RefEv e = {END(q), key}; if (voiceOn(key, v, 1.f, &e.s, 0, 0)) rpush(e); } }
             while (nrh && rh[0].end <= t1) { RefEv e = rpop(); slotRelease(&e.s, 0); }
             E.pos = t1; renderVoices(buf, BLOCK); finish(buf, BLOCK);
         }
