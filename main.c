@@ -12,7 +12,7 @@
 #include "font.h"
 #define TSF_IMPLEMENTATION
 #include "tsf.h"
-static tsf *sf;
+
 
 typedef union { uint32_t tick; float sec; } T;
 /* 8 bytes per note: 1 billion notes is about 8 GB.
@@ -234,113 +234,16 @@ static int loader(void *arg) {
     return 0;
 }
 
-/* ---------- audio: voices are allocated on demand. A key layers several voices when the pool has
-   headroom and falls back to one (retriggered) voice as it fills, so dense music never overloads it ---------- */
-#define RATE 48000
-#define BLOCK 128
+/* ---------- audio: see audio.h ---------- */
 static Song *song;
-static struct { double pos, speed; int playing; float vol; uint32_t next[128]; float held[128];
-    float phase[128], amp[128]; int layers[128], down[128], live[128]; float drum, lim; int minVel, drums, maxLayers; uint32_t rng; }
-    A = { .speed = 1, .vol = 0.7f, .lim = 1, .rng = 1, .minVel = 5, .drums = 1, .maxLayers = 4 };
 static float wave[2048];
 static SDL_AudioDeviceID dev;
-
 static uint32_t lowerStart(const Key *k, float t) {
     uint32_t lo = 0, hi = k->len; while (lo < hi) { uint32_t m = lo + (hi - lo) / 2; if (at(k, m)->s.sec < t) lo = m + 1; else hi = m; } return lo;
 }
-static void seek(double t) {
-    SDL_LockAudioDevice(dev);
-    double max = song ? song->length : 0;
-    A.pos = t > max ? max : t < -1 ? -1 : t;
-    for (int i = 0; i < 128; i++) { A.next[i] = song ? lowerStart(&song->k[i], (float)A.pos) : 0; A.held[i] = 0; A.amp[i] = 0; }
-    SDL_UnlockAudioDevice(dev);
-}
-/* One setting sizes everything: Voices/key = layers a key may stack, and the SoundFont pool is 128 x that.
-   (Call with the audio device locked.) */
-static void setPool(int perKey) {
-    A.maxLayers = perKey;
-    int n = perKey * 128; if (!sf || n == sf->voiceNum) return;
-    struct tsf_voice *v = realloc(sf->voices, n * sizeof *v); if (!v) return;
-    for (int i = sf->voiceNum; i < n; i++) v[i].playingPreset = -1;
-    sf->voices = v; sf->voiceNum = sf->maxVoiceNum = n; /* shrinking cuts off any voices past the new end */
-}
-static void release(int key) { tsf_note_off(sf, 0, key); A.layers[key] = 0; }
-/* Start voices for a key: stack up to Voices/key of them; a full key is restarted instead of stacking more. */
-static void sound(int key, int count, int vel) {
-    float v = vel / 127.f; int want = count < A.maxLayers ? count : A.maxLayers;
-    A.amp[key] = 0.18f * v * v * sqrtf((float)want); /* built-in synth: layers add loudness */
-    if (!sf) return;
-    if (A.layers[key] + want > A.maxLayers) release(key);
-    for (int i = 0; i < want; i++) tsf_note_on(sf, 0, key, v);
-    A.layers[key] += want;
-}
-/* Read every note that starts on this key before t1. Past the budget, notes are skipped (the picture still shows them all). */
-static void gather(int key, double t1, double *budget, int *count, int *vel, int *drum) {
-    Key *k = &song->k[key]; uint32_t i = A.next[key];
-    for (; i < k->len && at(k, i)->s.sec < t1; i++) {
-        if (*budget < 1) { uint32_t j = lowerStart(k, (float)t1); if (j > i + 1) i = j - 1; }
-        *budget -= 1;
-        Note *q = at(k, i);
-        if (VEL(q) <= A.minVel) continue; /* silent: never sounds */
-        if (CH(q) == 9) { if (A.drums && VEL(q) > *drum) *drum = VEL(q); continue; }
-        (*count)++; if (VEL(q) > *vel) *vel = VEL(q);
-        if (END(q) > A.held[key]) A.held[key] = END(q);
-    }
-    A.next[key] = i;
-}
-static void advance(int n) { /* move the song forward one block and start whatever begins in it */
-    double t1 = A.pos + n * A.speed / RATE, budget = 15000000.0 * n * A.speed / RATE; /* 15 million notes per second */
-    static unsigned rot;
-    for (int kk = 0; kk < 128; kk++) {
-        int key = (kk + rot) & 127, count = 0, vel = 0, drum = 0; /* start key moves each block so no pitch is favoured */
-        gather(key, t1, &budget, &count, &vel, &drum);
-        if (count) sound(key, count, vel);
-        if (drum && drum / 127.f * 0.1f > A.drum) A.drum = drum / 127.f * 0.1f;
-        A.down[key] = A.held[key] > t1;
-    }
-    rot += 37; A.pos = t1;
-    if (A.pos > song->length + 1) A.playing = 0;
-}
-static void synth(float *mix, int n) { /* built-in fallback sound, one oscillator per key */
-    for (int key = 0; key < 128; key++) {
-        float a = A.amp[key]; if (a < 0.0002f) { A.amp[key] = 0; continue; }
-        float hz = 440.f * powf(2, (key - 69) / 12.f), step = hz * 2048 / RATE, ph = A.phase[key];
-        float dec = (A.down[key] || A.live[key]) ? 0.9994f - key * 0.000004f : 0.975f; /* low notes ring longer */
-        float perSample = powf(dec, 1.f / 8), gain = key < 48 ? 1.2f : key > 84 ? 0.6f : 1.f;
-        for (int j = 0; j < n; j++) { mix[j] += wave[(int)ph & 2047] * a * gain; ph += step; if (ph >= 2048) ph -= 2048; a *= perSample; }
-        A.phase[key] = ph; A.amp[key] = a;
-    }
-}
-static void finish(float *o, int n) { /* volume, then a soft limiter shared by both sound paths so stacked voices never clip */
-    for (int j = 0; j < n; j++) {
-        float l = o[j * 2] * A.vol, r = o[j * 2 + 1] * A.vol, m = fmaxf(fabsf(l), fabsf(r));
-        if (m * A.lim > 0.9f) A.lim = 0.9f / m; else A.lim += (1 - A.lim) * 0.0002f;
-        o[j * 2] = l * A.lim; o[j * 2 + 1] = r * A.lim;
-    }
-}
-static void audio(void *u, Uint8 *out, int bytes) {
-    (void)u; float *f = (float *)out; int frames = bytes / 8;
-    for (int off = 0; off < frames; off += BLOCK) {
-        int n = frames - off < BLOCK ? frames - off : BLOCK; float *o = f + off * 2;
-        if (A.playing && song) advance(n); else memset(A.down, 0, sizeof A.down);
-        if (sf) {
-            for (int k = 0; k < 128; k++) if (A.layers[k] && !A.down[k] && !A.live[k]) release(k);
-            tsf_render_float(sf, o, n, 0);
-        } else {
-            float mix[BLOCK] = {0}; synth(mix, n);
-            for (int j = 0; j < n; j++) { /* drum noise */
-                if (A.drum > 0.0002f) { A.rng ^= A.rng << 13; A.rng ^= A.rng >> 17; A.rng ^= A.rng << 5; mix[j] += ((A.rng & 0xFFFF) / 32768.f - 1) * A.drum; A.drum *= 0.996f; }
-                o[j * 2] = o[j * 2 + 1] = mix[j];
-            }
-        }
-        finish(o, n);
-    }
-}
-static void strike(int key, int on) {
-    SDL_LockAudioDevice(dev); A.live[key] = on;
-    if (on) { A.amp[key] = 0.18f; if (sf) { tsf_note_on(sf, 0, key, 0.8f); A.layers[key]++; } }
-    SDL_UnlockAudioDevice(dev);
-}
+#include "audio.h"
+static void seek(double t) { audioSeek(t); }
+static void strike(int key, int on) { audioStrike(key, on); }
 
 /* ---------- drawing ---------- */
 #define SIZEW 210
@@ -475,9 +378,7 @@ static void startLoad(const char *path) {
     if (SDL_AtomicGet(&loadState) == 1) return;
     snprintf(loadPath, sizeof loadPath, "%s", path);
     /* release the old song first so two big files are never in memory together */
-    if (dev) SDL_LockAudioDevice(dev);
-    Song *old = song; song = NULL; A.playing = 0;
-    if (dev) SDL_UnlockAudioDevice(dev);
+    Song *old = song; song = NULL; audioSetSong(NULL, 0); /* returns once the engine has let go of it */
     freeSong(old);
     SDL_AtomicSet(&loadPct, 0); SDL_AtomicSet(&loadState, 1);
     SDL_Thread *t = SDL_CreateThread(loader, "load", NULL);
@@ -492,7 +393,7 @@ static void commas(uint64_t v, char *out) {
 static char vbuf[8]; static int editing, fresh;
 static void editBegin(void) { snprintf(vbuf, sizeof vbuf, "%d", A.maxLayers); editing = fresh = 1; SDL_StartTextInput(); }
 static void editEnd(int commit) {
-    if (commit && vbuf[0]) { int v = atoi(vbuf); v = v < 1 ? 1 : v > 64 ? 64 : v; SDL_LockAudioDevice(dev); setPool(v); SDL_UnlockAudioDevice(dev); }
+    if (commit && vbuf[0]) { int v = atoi(vbuf); v = v < 1 ? 1 : v > 64 ? 64 : v; audioSetLayers(v); }
     editing = 0; SDL_StopTextInput();
 }
 static void editType(const char *s) {
@@ -508,10 +409,11 @@ int main(int argc, char **argv) {
     if (!win || !ren) { SDL_ShowSimpleMessageBox(16, "Error", SDL_GetError(), NULL); return 1; }
     for (int i = 0; i < 2048; i++) { double a = i * 6.283185307 / 2048; wave[i] = (float)((sin(a) + .45 * sin(2 * a) + .22 * sin(3 * a) + .1 * sin(4 * a) + .05 * sin(6 * a)) / 1.4); }
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-        SDL_AudioSpec want = {0}; want.freq = RATE; want.format = AUDIO_F32SYS; want.channels = 2; want.samples = 1024; want.callback = audio;
+        SDL_AudioSpec want = {0}; want.freq = RATE; want.format = AUDIO_F32SYS; want.channels = 2; want.samples = 1024; want.callback = audioCb;
         dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
-        if (dev) SDL_PauseAudioDevice(dev, 0);
     }
+    audioStart(dev != 0); /* with no sound card the engine still runs the song clock */
+    if (dev) SDL_PauseAudioDevice(dev, 0);
     startWorkers();
     SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
     if (argc > 1 && argv[1][0] != '-') startLoad(argv[1]);
@@ -544,10 +446,10 @@ int main(int argc, char **argv) {
                 if (!down) continue;
                 if (k == SDLK_ESCAPE) run = 0;
                 else if (k == SDLK_o) openReq = 1;
-                else if (k == SDLK_SPACE && song) { if (!A.playing && A.pos >= song->length) seek(-1); SDL_LockAudioDevice(dev); A.playing = !A.playing; SDL_UnlockAudioDevice(dev); }
+                else if (k == SDLK_SPACE && song) { if (!audioPlaying() && audioPos() >= song->length) seek(-1); audioPlay(!audioPlaying()); }
                 else if (k == SDLK_r) seek(-1);
-                else if (k == SDLK_LEFT) seek(A.pos - 5);
-                else if (k == SDLK_RIGHT) seek(A.pos + 5);
+                else if (k == SDLK_LEFT) seek(audioPos() - 5);
+                else if (k == SDLK_RIGHT) seek(audioPos() + 5);
                 else if (k == SDLK_UP) { span /= 1.25; if (span < 0.1) span = 0.1; }
                 else if (k == SDLK_DOWN) { span *= 1.25; if (span > 16) span = 16; }
                 else if (k == SDLK_MINUS && A.speed > 0.15) A.speed -= 0.1;
@@ -557,10 +459,10 @@ int main(int argc, char **argv) {
                 else if (k == SDLK_PAGEDOWN && octave > 24) octave -= 12;
                 else if (k == SDLK_PAGEUP && octave < 96) octave += 12;
                 else if ((k == SDLK_SEMICOLON && A.minVel > 0) || (k == SDLK_QUOTE && A.minVel < 126)) {
-                    SDL_LockAudioDevice(dev); A.minVel += k == SDLK_QUOTE ? 1 : -1; SDL_UnlockAudioDevice(dev); seek(A.pos);
+                    A.minVel += k == SDLK_QUOTE ? 1 : -1; audioReseek();
                 }
                 else if (k == SDLK_l) editBegin();
-                else if (k == SDLK_p) { A.drums = !A.drums; seek(A.pos); }
+                else if (k == SDLK_p) { A.drums = !A.drums; audioReseek(); }
                 else if (k == SDLK_i) dimSilent = !dimSilent;
                 else if (k == SDLK_t) byTrack = !byTrack;
                 else if (k == SDLK_F1) help = !help;
@@ -584,12 +486,11 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (sfReq) { char p[4096]; sfMode = 1; int got = openDialog(p, sizeof p); sfMode = 0; if (got) { tsf *n = tsf_load_filename(p); if (n) { tsf_set_output(n, TSF_STEREO_INTERLEAVED, RATE, -10); tsf_set_max_voices(n, A.maxLayers * 128); SDL_LockAudioDevice(dev); tsf_close(sf); sf = n; memset(A.layers, 0, sizeof A.layers); SDL_UnlockAudioDevice(dev); } else SDL_ShowSimpleMessageBox(16, "SoundFont", "Could not load it", win); } }
+        if (sfReq) { char p[4096]; sfMode = 1; int got = openDialog(p, sizeof p); sfMode = 0; if (got) { tsf *n = tsf_load_filename(p); if (n) { tsf_set_output(n, TSF_STEREO_INTERLEAVED, RATE, -10); audioSetSF(n); } else SDL_ShowSimpleMessageBox(16, "SoundFont", "Could not load it", win); } }
         if (openReq) { char path[4096]; if (openDialog(path, sizeof path)) startLoad(path); }
         int st = SDL_AtomicGet(&loadState);
         if (st == 2) {
-            SDL_LockAudioDevice(dev); freeSong(song); song = pending; pending = NULL; A.playing = 1; SDL_UnlockAudioDevice(dev);
-            seek(-1);
+            freeSong(song); song = pending; pending = NULL; audioSetSong(song, 1);
             const char *b = loadPath; for (const char *p = loadPath; *p; p++) if (*p == '/' || *p == '\\') b = p + 1;
             snprintf(songName, sizeof songName, "%.120s", b); loadErr[0] = 0; SDL_AtomicSet(&loadState, 0);
         } else if (st == 3) SDL_AtomicSet(&loadState, 0);
@@ -597,8 +498,7 @@ int main(int argc, char **argv) {
         /* smooth clock: follow the audio position, interpolate between callbacks */
         Uint64 now = SDL_GetPerformanceCounter(); double dt = (double)(now - prev) / freq; prev = now;
         if (dt > 0) fps = fps * 0.95 + 0.05 / dt;
-        if (!dev && A.playing && song) A.pos += dt * A.speed;
-        SDL_LockAudioDevice(dev); double pos = A.pos; int playing = A.playing; SDL_UnlockAudioDevice(dev);
+        double pos = audioPos(); int playing = audioPlaying();
         if (pos != lastPos) { lastPos = pos; lastAudio = now; }
         if (playing) {
             double target = pos + (double)(now - lastAudio) / freq * A.speed;
@@ -633,7 +533,7 @@ int main(int argc, char **argv) {
             int s = shown < 0 ? 0 : (int)shown, l = (int)song->length;
             snprintf(line, sizeof line, "%s %d:%02d / %d:%02d   Notes %s / %s   NPS %s", playing ? ">" : "||", s / 60, s % 60, l / 60, l % 60, a, c, d);
             text(78 * ui, 7 * ui, line, 0xFFFFFF, ui);
-            snprintf(line, sizeof line, "%s   tracks %d   speed %.1fx   %.0f fps   F1 help", songName, song->tracks, A.speed, fps);
+            snprintf(line, sizeof line, "%s   tracks %d   speed %.1fx   %.0f fps   snd %d v %d%%   F1 help", songName, song->tracks, A.speed, fps, atomic_load(&E.statVoices), atomic_load(&E.statLoad));
             rect(4 * ui, barH + 4 * ui, (int)strlen(line) * 8 * ui + 8 * ui, 20 * ui, 0x0B0D12);
             text(8 * ui, barH + 6 * ui, line, 0xC9D1E0, ui);
             uint64_t quiet = 0; for (int i = 0; i <= A.minVel; i++) quiet += song->hist[i];
@@ -681,6 +581,7 @@ int main(int argc, char **argv) {
         SDL_RenderPresent(ren);
         SDL_Delay(1);
     }
+    audioStop();
     if (dev) SDL_CloseAudioDevice(dev);
     SDL_Quit();
     return 0;

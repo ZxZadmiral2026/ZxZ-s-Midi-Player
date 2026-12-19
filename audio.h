@@ -1,0 +1,391 @@
+/* A+ MIDI Player audio engine. Included by main.c after tsf.h, Song and lowerStart().
+ *
+ *  render thread --> ring (16384 frames) --> device callback (copy only, never blocks)
+ *
+ *  - Everything that makes sound runs on the render thread. The UI talks to it through a small command queue
+ *    (seek, play, song, soundfont, voice limit, live keys), so the UI never waits for a busy audio block.
+ *  - Every key owns a fixed range of SoundFont voices. Keys are independent, so they are rendered in parallel
+ *    on worker threads (dynamic hand-out, one private accumulator per thread, summed at the end).
+ *  - All onsets on a key inside one block collapse into ONE voice per matching region. Power-sum gain
+ *    sqrt(sum v^2)/vmax stands in for the stack, so a thousand notes cost one voice start, not a thousand.
+ *  - Each voice is released at the end time of its own notes (not "when the whole key is up"), the oldest voice
+ *    on a key fades in 10 ms when Voices/key is exceeded (no more hard cut / restart of the whole key).
+ *  - Lookahead peak limiter (1.3 ms) instead of an instant-attack gain clamp.
+ */
+#include <stdatomic.h>
+#define RATE 48000
+#define BLOCK 128
+#define MAXL 64          /* Voices/key limit (UI allows 1..64) */
+#define MAXR 6           /* SoundFont regions sounding at once for one key+velocity (layers/stereo pairs) */
+#define RINGF 16384u     /* output ring, frames (power of two, multiple of BLOCK) */
+#define NSTAMP (RINGF / BLOCK)
+#define LA 64            /* limiter lookahead, samples */
+#define GMAX 16.f        /* largest gain a merged stack may add (+24 dB) */
+#define MAXWORK 16
+#define PAR_MIN 96       /* go parallel above this many sounding voices */
+
+typedef struct { int v[MAXR], nv; unsigned tag; float end, amp; int rel; } Slot; /* one merged note group */
+typedef struct { Slot s[MAXL]; int head, n; } KeyRing;                          /* oldest first */
+typedef struct { int type, a, b; double d; void *p; SDL_sem *ack; } Cmd;
+enum { C_SEEK, C_PLAY, C_SONG, C_SF, C_POOL, C_STRIKE };
+
+/* settings the UI changes directly (plain word-sized fields, read by the render thread) */
+static struct { double speed; float vol; int minVel, drums, maxLayers; int live[128]; }
+    A = { .speed = 1, .vol = 0.7f, .minVel = 5, .drums = 1, .maxLayers = 4 };
+
+static struct {
+    tsf *sf; Song *song; double pos; int playing, layers, R, V, vOverride; unsigned tag; float **remain; int nreg; /* per region: share of sample energy still to come, by 1024-sample chunk */
+    uint32_t next[128]; float held[128];
+    KeyRing kr[128]; Slot live[128]; int liveOn[128];
+    float phase[128], amp[128]; int down[128]; float drum; uint32_t rng;
+    /* limiter */
+    float dly[LA][2], nd[LA + 1]; double gsum, gm[LA]; float gr; int di, ni, gi; int nolimit;
+    /* output ring */
+    float ring[RINGF * 2]; struct { double pos; float speed; } stamp[NSTAMP];
+    atomic_uint wr, rd, flushGen, flushPos; unsigned rdl, cbGen;
+    atomic_int heardQ, playPub; atomic_uint underruns;
+    /* thread plumbing */
+    SDL_Thread *th; SDL_sem *need; atomic_int quit; int hasDev; SDL_mutex *cm; Cmd cq[256]; int ncq;
+    /* parallel voice rendering */
+    SDL_Thread *wt[MAXWORK]; SDL_sem *go[MAXWORK], *done; int nw;
+    atomic_int nextKey; int act[128], nact, nn; float acc[MAXWORK + 1][BLOCK * 2];
+    /* stats for the HUD */
+    atomic_int statVoices, statLoad;
+} E = { .heardQ = -16384, .rng = 1, .gr = 1, .layers = 4, .R = 1 };
+
+/* ---------- voices ---------- */
+static inline int slotValid(const Slot *s, int i) {
+    const struct tsf_voice *v = &E.sf->voices[s->v[i]]; return v->playingPreset != -1 && v->playIndex == s->tag;
+}
+static int slotAlive(const Slot *s) { for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) return 1; return 0; }
+static void slotRelease(Slot *s) {
+    if (s->rel) return; s->rel = 1;
+    for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) tsf_voice_end(E.sf, &E.sf->voices[s->v[i]]);
+}
+static void slotQuick(Slot *s) { /* 10 ms fade */
+    s->rel = 1; for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) tsf_voice_endquick(E.sf, &E.sf->voices[s->v[i]]);
+}
+/* start every region of preset 0 that matches key+velocity, inside this key's own voice range */
+static int voiceOn(int key, int vel, float gain, Slot *s) {
+    tsf *f = E.sf; s->nv = 0; s->rel = 0; s->tag = ++E.tag;
+    if (!f || f->presetNum < 1 || !E.V) return 0;
+    struct tsf_preset *pr = &f->presets[0]; struct tsf_region *rg = pr->regions, *re = rg + pr->regionNum;
+    struct tsf_voice *base = f->voices + (size_t)key * E.V, *end = base + E.V, *scan = base;
+    float fv = vel / 127.f;
+    for (; rg != re && s->nv < E.R; rg++) {
+        if (key < rg->lokey || key > rg->hikey || vel < rg->lovel || vel > rg->hivel) continue;
+        struct tsf_voice *v = scan; while (v != end && v->playingPreset != -1) v++;
+        if (v == end) break;
+        scan = v + 1;
+        v->region = rg; v->playingPreset = 0; v->playingKey = key; v->playIndex = s->tag; v->heldSustain = 0;
+        v->noteGainDB = f->globalGainDB - rg->attenuation - tsf_gainToDecibels(1.0f / fv) + tsf_gainToDecibels(gain);
+        tsf_voice_calcpitchratio(v, 0, f->outSampleRate);
+        v->panFactorLeft = TSF_SQRTF(0.5f - rg->pan); v->panFactorRight = TSF_SQRTF(0.5f + rg->pan);
+        v->sourceSamplePosition = rg->offset;
+        TSF_BOOL doLoop = (rg->loop_mode != TSF_LOOPMODE_NONE && rg->loop_start < rg->loop_end);
+        v->loopStart = doLoop ? rg->loop_start : 0; v->loopEnd = doLoop ? rg->loop_end : 0;
+        tsf_voice_envelope_setup(&v->ampenv, &rg->ampenv, key, (short)vel, TSF_TRUE, f->outSampleRate);
+        tsf_voice_envelope_setup(&v->modenv, &rg->modenv, key, (short)vel, TSF_FALSE, f->outSampleRate);
+        float fc = rg->initialFilterFc <= 13500 ? tsf_cents2Hertz((float)rg->initialFilterFc) / f->outSampleRate : 1.0f;
+        v->lowpass.QInv = 1.0 / TSF_POW(10.0, (rg->initialFilterQ / 10.0f) / 20.0);
+        v->lowpass.z1 = v->lowpass.z2 = 0; v->lowpass.active = fc < 0.499f;
+        if (v->lowpass.active) tsf_voice_lowpass_setup(&v->lowpass, fc);
+        tsf_voice_lfo_setup(&v->modlfo, rg->delayModLFO, rg->freqModLFO, f->outSampleRate);
+        tsf_voice_lfo_setup(&v->viblfo, rg->delayVibLFO, rg->freqVibLFO, f->outSampleRate);
+        s->v[s->nv++] = (int)(v - f->voices);
+    }
+    return s->nv;
+}
+/* (Re)build the voice pool for the current font and Voices/key. Render thread only. */
+static void poolSetup(void) {
+    for (int i = 0; i < 128; i++) { E.kr[i].n = E.kr[i].head = 0; E.liveOn[i] = 0; }
+    memset(E.live, 0, sizeof E.live); for (int i = 0; i < E.nreg; i++) free(E.remain[i]); free(E.remain); E.remain = NULL; E.nreg = 0;
+    E.V = 0; if (!E.sf) return;
+    tsf *f = E.sf; if (f->presetNum > 0) { E.nreg = f->presets[0].regionNum; E.remain = calloc(E.nreg ? E.nreg : 1, sizeof *E.remain); if (!E.remain) E.nreg = 0; }
+    int L = E.layers < 1 ? 1 : E.layers > MAXL ? MAXL : E.layers; E.layers = L;
+    static uint8_t cnt[128][128]; memset(cnt, 0, sizeof cnt);
+    if (f->presetNum > 0) for (int r = 0; r < f->presets[0].regionNum; r++) {
+        const struct tsf_region *g = &f->presets[0].regions[r];
+        for (int k = g->lokey; k <= g->hikey && k < 128; k++) for (int v = g->lovel; v <= g->hivel && v < 128; v++) cnt[k][v]++;
+    }
+    int R = 1; for (int k = 0; k < 128; k++) for (int v = 0; v < 128; v++) if (cnt[k][v] > R) R = cnt[k][v];
+    E.R = R > MAXR ? MAXR : R; int V = E.vOverride ? E.vOverride : (L + 4) * E.R + E.R; /* L slots + a few fading retired ones + the live key */
+    size_t n = 128 * (size_t)V; struct tsf_voice *nv = realloc(f->voices, n * sizeof *nv);
+    if (!nv) { f->voiceNum = 0; return; }
+    f->voices = nv; f->voiceNum = (int)n; f->maxVoiceNum = 0; E.V = V;
+    for (size_t i = 0; i < n; i++) nv[i].playingPreset = -1;
+}
+
+/* ---------- triggering ---------- */
+/* share of a region's sample energy that is still ahead of a voice (1 at the start, 0 at the end), from a chunked
+   suffix sum of the sample data, built the first time a voice of that region is retired */
+#define ECH 1024
+static float regionRemain(const struct tsf_voice *v) {
+    int ri = (int)(v->region - E.sf->presets[0].regions); if (ri < 0 || ri >= E.nreg) return 1;
+    const struct tsf_region *g = v->region; unsigned len = g->end > g->offset ? g->end - g->offset : 0;
+    if (!E.remain[ri]) {
+        unsigned nc = len / ECH + 2; float *s = calloc(nc + 1, sizeof *s); if (!s) return 1;
+        for (unsigned c = 0; c < nc - 1; c++) { double e = 0; const float *x = E.sf->fontSamples + g->offset + (size_t)c * ECH; unsigned m = len - c * ECH < ECH ? len - c * ECH : ECH; for (unsigned i = 0; i < m; i++) e += (double)x[i] * x[i]; s[c] = (float)e; }
+        for (int c = (int)nc - 2; c >= 0; c--) s[c] += s[c + 1];
+        float t = s[0] > 0 ? s[0] : 1; for (unsigned c = 0; c < nc; c++) s[c] /= t; E.remain[ri] = s;
+    }
+    double p = v->sourceSamplePosition - g->offset; if (p < 0) p = 0;
+    unsigned c = (unsigned)(p / ECH); if (c > len / ECH + 1) c = len / ECH + 1; return E.remain[ri][c];
+}
+/* how loud a group is still going to be, in velocity-gain units: start loudness x envelope level x energy left in the sample */
+static float slotLevel(const Slot *s) {
+    for (int i = 0; i < s->nv; i++) if (slotValid(s, i)) { const struct tsf_voice *v = &E.sf->voices[s->v[i]]; return s->amp * v->ampenv.level * sqrtf(regionRemain(v)); }
+    return 0;
+}
+static void trigger(int key, int count, int vmax, double sumsq, float end) {
+    float vn = vmax / 127.f, g = (float)(sqrt(sumsq) / vmax);
+    if (end > E.held[key]) E.held[key] = end;
+    if (!E.sf) { if (g > GMAX) g = GMAX; E.amp[key] = 0.18f * vn * vn * (g > 1 ? g : 1); (void)count; return; }
+    KeyRing *r = &E.kr[key]; float carry = 0;
+    if (r->n >= E.layers) { /* retire a voice: prefer one already fading, else the oldest. Its remaining energy is not thrown away:
+                               it is added (power sum) to the voice starting now, so a dense stack keeps its level. */
+        int pick = 0; for (int i = 0; i < r->n; i++) if (r->s[(r->head + i) % MAXL].rel) { pick = i; break; }
+        Slot *o = &r->s[(r->head + pick) % MAXL]; carry = slotLevel(o); slotQuick(o);
+        for (int i = pick; i + 1 < r->n; i++) r->s[(r->head + i) % MAXL] = r->s[(r->head + i + 1) % MAXL];
+        r->n--;
+    }
+    float a = vn * g; a = sqrtf(a * a + carry * carry); g = a / vn; if (g > GMAX) g = GMAX;
+    Slot s; s.end = end; s.amp = vn * g;
+    if (!voiceOn(key, vmax, g, &s) && r->n) { /* range exhausted by fading voices: cut the oldest hard and retry once */
+        Slot *o = &r->s[r->head];
+        for (int i = 0; i < o->nv; i++) if (slotValid(o, i)) E.sf->voices[o->v[i]].playingPreset = -1;
+        r->head = (r->head + 1) % MAXL; r->n--; voiceOn(key, vmax, g, &s);
+    }
+    if (s.nv) r->s[(r->head + r->n++) % MAXL] = s;
+}
+/* release finished groups, drop dead ones */
+static void tend(int key, double t, int all) {
+    KeyRing *r = &E.kr[key]; int m = 0;
+    for (int i = 0; i < r->n; i++) {
+        Slot *s = &r->s[(r->head + i) % MAXL];
+        if (!s->rel && (all || s->end <= t)) slotRelease(s);
+        if (slotAlive(s)) { if (m != i) r->s[(r->head + m) % MAXL] = *s; m++; }
+    }
+    r->n = m;
+}
+static void strikeNow(int key, int on) {
+    E.liveOn[key] = on;
+    if (on) { E.amp[key] = 0.18f; if (E.sf) { if (E.live[key].nv) slotQuick(&E.live[key]); voiceOn(key, 102, 1, &E.live[key]); } }
+    else if (E.sf && E.live[key].nv) slotRelease(&E.live[key]);
+}
+
+/* ---------- song clock ---------- */
+static void flushRing(void) {
+    if (!E.th) return;
+    atomic_store(&E.flushPos, atomic_load(&E.wr)); atomic_fetch_add(&E.flushGen, 1);
+}
+static void doSeek(double t) {
+    double max = E.song ? E.song->length : 0;
+    E.pos = t > max ? max : t < -1 ? -1 : t;
+    for (int i = 0; i < 128; i++) {
+        E.next[i] = E.song ? lowerStart(&E.song->k[i], (float)E.pos) : 0; E.held[i] = 0; E.amp[i] = 0;
+        if (E.sf && E.V) tend(i, 0, 1);
+    }
+    flushRing();
+}
+/* Read every note that starts on this key before t1. Past the budget, notes are skipped (the picture still shows them all). */
+static void gather(int key, double t1, double *budget, int *count, int *vmax, double *sumsq, float *end, int *drum) {
+    Key *k = &E.song->k[key]; uint32_t i = E.next[key];
+    for (; i < k->len && at(k, i)->s.sec < t1; i++) {
+        if (*budget < 1) { uint32_t j = lowerStart(k, (float)t1); if (j > i + 1) i = j - 1; }
+        *budget -= 1;
+        Note *q = at(k, i); int v = VEL(q);
+        if (v <= A.minVel) continue; /* silent: never sounds */
+        if (CH(q) == 9) { if (A.drums && v > *drum) *drum = v; continue; }
+        (*count)++; *sumsq += (double)v * v; if (v > *vmax) *vmax = v;
+        float e = END(q); if (e > *end) *end = e;
+    }
+    E.next[key] = i;
+}
+static void advance(int n) { /* move the song forward one block and start whatever begins in it */
+    double t1 = E.pos + n * A.speed / RATE, budget = 15000000.0 * n * A.speed / RATE; /* 15 million notes per second */
+    static unsigned rot;
+    for (int kk = 0; kk < 128; kk++) {
+        int key = (kk + rot) & 127, count = 0, vmax = 0, drum = 0; double sumsq = 0; float end = 0; /* start key moves each block so no pitch is favoured */
+        gather(key, t1, &budget, &count, &vmax, &sumsq, &end, &drum);
+        if (count) trigger(key, count, vmax, sumsq, end);
+        if (drum && drum / 127.f * 0.1f > E.drum) E.drum = drum / 127.f * 0.1f;
+        E.down[key] = E.held[key] > t1;
+        if (E.sf && E.V) tend(key, t1, 0);
+    }
+    rot += 37; E.pos = t1;
+    if (E.pos > E.song->length + 1) { E.playing = 0; atomic_store(&E.playPub, 0); }
+}
+
+/* ---------- voice rendering, keys in parallel ---------- */
+static void renderKeys(int id, float *out) {
+    for (;;) {
+        int i = atomic_fetch_add(&E.nextKey, 1); if (i >= E.nact) break;
+        struct tsf_voice *v = E.sf->voices + (size_t)E.act[i] * E.V, *ve = v + E.V;
+        for (; v != ve; v++) if (v->playingPreset != -1) tsf_voice_render(E.sf, v, out, E.nn);
+    }
+}
+static int workerMain(void *arg) {
+    int w = (int)(intptr_t)arg, id = w + 1;
+    for (;;) {
+        SDL_SemWait(E.go[w]); if (atomic_load(&E.quit)) break;
+        memset(E.acc[id], 0, E.nn * 8); renderKeys(id, E.acc[id]); SDL_SemPost(E.done);
+    }
+    return 0;
+}
+static void renderVoices(float *o, int n) {
+    int total = 0; E.nact = 0; E.nn = n; memset(o, 0, n * 8);
+    for (int key = 0; key < 128; key++) {
+        const struct tsf_voice *v = E.sf->voices + (size_t)key * E.V; int c = 0;
+        for (int i = 0; i < E.V; i++) c += v[i].playingPreset != -1;
+        if (c) { E.act[E.nact++] = key; total += c; }
+    }
+    atomic_store(&E.statVoices, total);
+    if (!E.nact) return;
+    atomic_store(&E.nextKey, 0);
+    if (E.nw && total >= PAR_MIN) {
+        for (int w = 0; w < E.nw; w++) SDL_SemPost(E.go[w]);
+        renderKeys(0, o);
+        for (int w = 0; w < E.nw; w++) SDL_SemWait(E.done);
+        for (int t = 1; t <= E.nw; t++) { const float *a = E.acc[t]; for (int j = 0; j < n * 2; j++) o[j] += a[j]; }
+    } else renderKeys(0, o);
+}
+static void synth(float *mix, int n) { /* built-in fallback sound, one oscillator per key */
+    for (int key = 0; key < 128; key++) {
+        float a = E.amp[key]; if (a < 0.0002f) { E.amp[key] = 0; continue; }
+        float hz = 440.f * powf(2, (key - 69) / 12.f), step = hz * 2048 / RATE, ph = E.phase[key];
+        float dec = (E.down[key] || E.liveOn[key]) ? 0.9994f - key * 0.000004f : 0.975f; /* low notes ring longer */
+        float perSample = powf(dec, 1.f / 8), gain = key < 48 ? 1.2f : key > 84 ? 0.6f : 1.f;
+        for (int j = 0; j < n; j++) { mix[j] += wave[(int)ph & 2047] * a * gain; ph += step; if (ph >= 2048) ph -= 2048; a *= perSample; }
+        E.phase[key] = ph; E.amp[key] = a;
+    }
+}
+/* volume, then a lookahead peak limiter: gain is the box average of a running minimum, so it is already down when a
+   peak arrives and can never let one through; release is a slow one-pole. */
+static void finish(float *o, int n) {
+    const float T = 0.9f, REL = 0.00025f;
+    for (int j = 0; j < n; j++) {
+        float l = o[j * 2] * A.vol, r = o[j * 2 + 1] * A.vol;
+        if (E.nolimit) { o[j * 2] = l; o[j * 2 + 1] = r; continue; }
+        float pk = fmaxf(fabsf(l), fabsf(r)), need = pk > T ? T / pk : 1.f;
+        E.nd[E.ni] = need; E.ni = E.ni == LA ? 0 : E.ni + 1;
+        float gmin = 1; for (int k = 0; k <= LA; k++) if (E.nd[k] < gmin) gmin = E.nd[k];
+        float relax = E.gr + (1 - E.gr) * REL; E.gr = gmin < relax ? gmin : relax;
+        E.gsum += E.gr - E.gm[E.gi]; E.gm[E.gi] = E.gr; E.gi = E.gi == LA - 1 ? 0 : E.gi + 1;
+        float g = (float)(E.gsum / LA), dl = E.dly[E.di][0], dr = E.dly[E.di][1];
+        E.dly[E.di][0] = l; E.dly[E.di][1] = r; E.di = E.di == LA - 1 ? 0 : E.di + 1;
+        o[j * 2] = dl * g; o[j * 2 + 1] = dr * g;
+    }
+}
+/* one block of stereo audio */
+static void renderBlock(float *o) {
+    int n = BLOCK;
+    if (E.playing && E.song) advance(n);
+    else { memset(E.down, 0, sizeof E.down); if (E.sf && E.V) for (int k = 0; k < 128; k++) if (E.kr[k].n) tend(k, 0, 1); }
+    if (E.sf && E.V) renderVoices(o, n);
+    else {
+        float mix[BLOCK] = {0}; synth(mix, n);
+        for (int j = 0; j < n; j++) { /* drum noise */
+            if (E.drum > 0.0002f) { E.rng ^= E.rng << 13; E.rng ^= E.rng >> 17; E.rng ^= E.rng << 5; mix[j] += ((E.rng & 0xFFFF) / 32768.f - 1) * E.drum; E.drum *= 0.996f; }
+            o[j * 2] = o[j * 2 + 1] = mix[j];
+        }
+    }
+    finish(o, n);
+}
+
+/* ---------- commands from the UI ---------- */
+static void applyCmd(const Cmd *c) {
+    switch (c->type) {
+    case C_SEEK: doSeek(c->d > 1e18 ? E.pos : c->d); break;
+    case C_PLAY: E.playing = c->a; atomic_store(&E.playPub, E.playing); break;
+    case C_SONG: E.song = c->p; doSeek(-1); E.playing = c->a && c->p; atomic_store(&E.playPub, E.playing); break;
+    case C_SF: { tsf *old = E.sf; E.sf = c->p; if (old) tsf_close(old); poolSetup(); break; }
+    case C_POOL: E.layers = c->a; poolSetup(); break;
+    case C_STRIKE: strikeNow(c->a, c->b); break;
+    }
+    if (c->ack) SDL_SemPost(c->ack);
+}
+static void postCmd(Cmd c, int wait) {
+    if (!E.th) { applyCmd(&c); return; } /* offline: no thread, apply now */
+    if (wait) c.ack = SDL_CreateSemaphore(0);
+    SDL_LockMutex(E.cm);
+    if (E.ncq < 256) E.cq[E.ncq++] = c; else if (c.ack) SDL_SemPost(c.ack);
+    SDL_UnlockMutex(E.cm);
+    if (wait) { SDL_SemWait(c.ack); SDL_DestroySemaphore(c.ack); }
+}
+static void applyCommands(void) {
+    Cmd local[256]; int n;
+    SDL_LockMutex(E.cm); n = E.ncq; memcpy(local, E.cq, n * sizeof(Cmd)); E.ncq = 0; SDL_UnlockMutex(E.cm);
+    for (int i = 0; i < n; i++) applyCmd(&local[i]);
+}
+static void audioSeek(double t) { postCmd((Cmd){.type = C_SEEK, .d = t}, 0); }
+static void audioReseek(void) { postCmd((Cmd){.type = C_SEEK, .d = 1e30}, 0); }
+static void audioPlay(int on) { postCmd((Cmd){.type = C_PLAY, .a = on}, 0); }
+static void audioSetSong(Song *s, int autoplay) { postCmd((Cmd){.type = C_SONG, .p = s, .a = autoplay}, 1); } /* returns once the old song is no longer in use */
+static void audioSetSF(tsf *f) { postCmd((Cmd){.type = C_SF, .p = f}, 1); }
+static void audioSetLayers(int n) { n = n < 1 ? 1 : n > MAXL ? MAXL : n; A.maxLayers = n; postCmd((Cmd){.type = C_POOL, .a = n}, 0); }
+static void audioStrike(int key, int on) { A.live[key] = on; postCmd((Cmd){.type = C_STRIKE, .a = key, .b = on}, 0); }
+static double audioPos(void) { return atomic_load(&E.heardQ) / 16384.0; }
+static int audioPlaying(void) { return atomic_load(&E.playPub); }
+
+/* ---------- ring and threads ---------- */
+/* what the device wants: copy frames out of the ring (a gap plays silence) and note which song position that is */
+static void pull(float *dst, int frames) {
+    unsigned gen = atomic_load(&E.flushGen);
+    if (gen != E.cbGen) { E.cbGen = gen; unsigned fp = atomic_load(&E.flushPos); if ((int)(fp - E.rdl) > 0) E.rdl = fp; }
+    unsigned wr = atomic_load_explicit(&E.wr, memory_order_acquire), avail = wr - E.rdl;
+    int n = avail < (unsigned)frames ? (int)avail : frames;
+    for (int done = 0; done < n;) {
+        unsigned at0 = E.rdl + done, i = at0 & (RINGF - 1); int c = n - done; if (c > (int)(RINGF - i)) c = RINGF - i;
+        memcpy(dst + done * 2, E.ring + i * 2, c * 8); done += c;
+    }
+    if (n < frames) { memset(dst + n * 2, 0, (frames - n) * 8); if (E.rdl != 0 || wr != 0) atomic_fetch_add(&E.underruns, 1); }
+    if (n) {
+        unsigned last = E.rdl + n - 1; double p = E.stamp[(last / BLOCK) % NSTAMP].pos, sp = E.stamp[(last / BLOCK) % NSTAMP].speed;
+        atomic_store(&E.heardQ, (int)lround((p + ((last % BLOCK) + 1) * sp / RATE) * 16384));
+    }
+    E.rdl += n; atomic_store_explicit(&E.rd, E.rdl, memory_order_release);
+    if (E.need) SDL_SemPost(E.need);
+}
+static void audioCb(void *u, Uint8 *out, int bytes) { (void)u; pull((float *)out, bytes / 8); }
+static int engineMain(void *arg) {
+    (void)arg; Uint64 fq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter(); double owe = 0; static float scratch[1024 * 2];
+    while (!atomic_load(&E.quit)) {
+        applyCommands();
+        unsigned wr = atomic_load(&E.wr), rd = atomic_load(&E.rd), fill = wr - rd, target = E.playing ? 2048 : 768;
+        if (!E.hasDev) { /* no sound card: consume the ring by the wall clock so the song clock still runs */
+            Uint64 now = SDL_GetPerformanceCounter(); owe += (double)(now - last) / fq * RATE; last = now;
+            int f = (int)owe; if (f > 1024) f = 1024; if (f > 0) { pull(scratch, f); owe -= f; }
+        }
+        if (fill + BLOCK <= RINGF && fill < target) {
+            Uint64 a = SDL_GetPerformanceCounter(); unsigned i = wr & (RINGF - 1);
+            E.stamp[(wr / BLOCK) % NSTAMP].pos = E.pos; E.stamp[(wr / BLOCK) % NSTAMP].speed = E.playing ? (float)A.speed : 0;
+            renderBlock(E.ring + i * 2);
+            atomic_store_explicit(&E.wr, wr + BLOCK, memory_order_release);
+            double ms = (double)(SDL_GetPerformanceCounter() - a) * 1000 / fq; /* load = share of the block's real time, smoothed */
+            atomic_store(&E.statLoad, (int)(0.95 * atomic_load(&E.statLoad) + 0.05 * (ms / (BLOCK * 1000.0 / RATE)) * 100));
+        } else SDL_SemWaitTimeout(E.need, 2);
+    }
+    return 0;
+}
+static void audioInitCore(int threads) { /* state without the engine thread (offline tests call this alone) */
+    E.cm = SDL_CreateMutex(); E.done = SDL_CreateSemaphore(0);
+    if (threads > MAXWORK) threads = MAXWORK;
+    for (int w = 0; w < threads; w++) {
+        E.go[w] = SDL_CreateSemaphore(0);
+        if (!(E.wt[w] = SDL_CreateThread(workerMain, "audio-w", (void *)(intptr_t)w))) break; E.nw++;
+    }
+    for (int i = 0; i < NSTAMP; i++) E.stamp[i].pos = -1;
+    for (int i = 0; i < LA + 1; i++) E.nd[i] = 1; for (int i = 0; i < LA; i++) E.gm[i] = 1; E.gsum = LA;
+}
+static void audioStart(int hasDev) {
+    int cpu = SDL_GetCPUCount(), t = cpu / 2; const char *e = SDL_getenv("APLUS_AUDIO_THREADS"); /* extra render threads */
+    if (e) t = atoi(e) - 1; if (t < 0) t = 0;
+    audioInitCore(t); E.hasDev = hasDev; E.need = SDL_CreateSemaphore(0);
+    E.th = SDL_CreateThread(engineMain, "audio", NULL);
+}
+static void audioStop(void) {
+    if (!E.th) return;
+    atomic_store(&E.quit, 1); SDL_SemPost(E.need); SDL_WaitThread(E.th, NULL); E.th = NULL;
+    for (int w = 0; w < E.nw; w++) { SDL_SemPost(E.go[w]); SDL_WaitThread(E.wt[w], NULL); }
+}
