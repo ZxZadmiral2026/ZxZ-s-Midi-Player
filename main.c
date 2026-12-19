@@ -10,6 +10,10 @@
 #include <commdlg.h>
 #endif
 #include "font.h"
+/* Envelope/filter update granularity inside a voice (tsf default 64). The envelope is a staircase counted from the start of each render call, so with
+   64 the voices that straddle a block edge sit on a different staircase than the rest: a level step at every 64-sample boundary that is locked to
+   the block in fast repeats (a ~94 Hz tone). 32 removes it for 5-12 kHz repeats at about +15..20% render time. */
+#define TSF_RENDER_EFFECTSAMPLEBLOCK 32
 #define TSF_IMPLEMENTATION
 #include "tsf.h"
 

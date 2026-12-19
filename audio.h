@@ -17,12 +17,25 @@
  *    O(1) swap-remove), precomputed regionRemain() (no audio-thread calloc, loop-aware), proactive fusion of quiet
  *    released tails, and in-place retriggers whose crossfade tail is clamped to the gap until the next retrigger
  *    (total tail render cost per voice per block <= BLOCK + TAIL_MAX).
- *  - Adaptive load governor: it watches how empty the output ring is (not the CPU percentage: a block that takes 80% of
- *    its time is harmless while the ring stays full). Only when the ring keeps draining does it step down work, least
- *    audible first: tail lengths and the exciter/spread pass, then the Voices/key cap, and last the coalescing window of fast
- *    retriggers. It never drops regions (that would collapse stereo pairs to one side). The ring target also grows after an
- *    underrun and shrinks again when things are calm. Climbing back is one step per second of a full ring.
+ *  - The limiter holds its gain for 80 ms after a peak and recovers over 400 ms, so subsonic notes (50 ms per cycle at 20 Hz) cannot ride it.
+ *  - Velocity -> amplitude is (vel/127)^VELEXP (default 2.0, see the define); the note loop reads it from a table.
+ *  - Quality is fixed (no load governor). The ring target grows after an underrun and shrinks again when things are calm.
  *  - Lookahead peak limiter (1.3 ms) instead of an instant-attack gain clamp.
+ */
+/* FIXED(block-rate tone): one key repeated at ~5-12 kHz gave a sharp tone at 48000/BLOCK Hz (93.75 Hz at BLOCK 512) plus harmonics, +20..25 dB over
+ * the local spectrum. Causes, all block-locked (the tone moves with BLOCK):
+ *  1. A voice has one `stop` per block and tend() only runs after the block's notes are ingested, so a replaced note's release was overwritten
+ *     (steal before tend(), or a slot stolen twice in a block). The voice then sustained at full level until replaced. Now every retrigger carries
+ *     its own `pre` release (see trigger() and kind 4 in voiceRenderMono).
+ *  2. tsf's envelope is a staircase counted from each render call, so voices that straddle a block edge sat on a different 64-sample grid than the
+ *     rest. main.c now sets TSF_RENDER_EFFECTSAMPLEBLOCK 32 (about +15..20% render time).
+ *  3. RMAX / MAX_KEY_TRIGS were exactly BLOCK/KMIN, which a KMIN-spaced stream hits exactly; they now have 2x headroom.
+ * Measured with tests/tone (offline harness, SDL shim): max prominence at the block rate and its harmonics, original -> fixed, TimGM6mb, 64 layers:
+ *  6 kHz +25 -> +1 dB, 8 kHz +24 -> +1, 10 kHz +21 -> 0, normal music differs from the old output by -51 dB.
+ * Still open: at exactly KMIN spacing (12 kHz, period 4 samples) notes closer than KMIN are summed by design and still show the tone (+27 dB);
+ *  Voices/key 4..8 render almost silent at 10 kHz both before and after (not investigated); fuseQuietReleased still breaks block-size
+ *  independence for sparse notes (~100 notes/s, -22 dB null between BLOCK 128 and 512); the key stereo-spread (side) channel has its own
+ *  block-position dependent step (L/R only, not in the mono sum). tests/offline_new.inc is stale (doSeek signature, old Slot layout).
  */
 #include <stdatomic.h>
 #define RATE 48000
@@ -34,7 +47,21 @@
                             (try -DBLOCK=128 .. 2048). With no song playing the engine renders GRAIN-sized blocks for live-key latency. */
 #endif
 #define MAXL 1024        /* Voices/key limit (UI allows 1..1024) */
+#ifndef VELEXP
+#define VELEXP 2.0f      /* velocity -> amplitude = (vel/127)^VELEXP. 1: linear (TSF). 2: the SF2 / FluidSynth default (concave, 960 cB), -12 dB at vel 64.
+                            2.5: steeper than that, -15 dB at vel 64 and -30 dB at vel 32. 3: cubic, -18 dB / -36 dB. */
+#endif
+static float velLut[128]; /* built once; the note loop asks for it per note */
+static void velInit(void) { for (int v = 0; v < 128; v++) velLut[v] = VELEXP == 1.f ? v / 127.f : powf(v / 127.f, VELEXP); }
+static inline float velAmp(int v) { return velLut[v & 127]; }
+#ifndef LIM_HOLD_MS
+#define LIM_HOLD_MS 80   /* limiter: after the gain was pulled down it is held for this long (longer than one cycle of the lowest notes, 20 Hz = 50 ms) */
+#endif
+#ifndef LIM_REL_MS
+#define LIM_REL_MS 400   /* limiter: then it recovers with this time constant (it was 83 ms, short enough to follow a subsonic cycle and pump the gain) */
+#endif
 #define MAXR 6           /* SoundFont regions sounding at once for one key+velocity (layers/stereo pairs) */
+#define IDLE_TARGET 1536u /* ring fill kept while no song plays: must exceed the device callback size (1024 frames) or every callback underruns */
 #define RINGF 16384u     /* output ring, frames (power of two, multiple of BLOCK) */
 #define NSTAMP (RINGF / GRAIN)   /* song-position stamps, one per GRAIN frames of the ring */
 _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0, "BLOCK must be a multiple of GRAIN and divide RINGF");
@@ -59,11 +86,11 @@ _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0, "BLOCK must be a multip
 #define KMIN 4           /* notes on a key closer than this many samples (above 12 kHz) are added into one; nothing else limits the retrigger rate by count */
 #define KMAX (BLOCK / KMIN) /* kicks per key per block: room for one per KMIN samples, so no per-block cap can make a block-periodic pattern */
 #define XMAX (BLOCK / KMIN) /* exciter hits per key per block (each kick drives the transient exciter at its own sample) */
-#define RMAX (BLOCK / KMIN) /* in-block voice replacements per key: one per KMIN samples, so never a per-block cap in practice */
-#define RMIN 4           /* retriggers closer than RMIN samples on the same voice fuse in power (the governor raises this under load) */
+#define RMAX (2 * BLOCK / KMIN) /* in-block voice replacements per key: one per KMIN samples, with 2x headroom: a note-count cap that a stream can hit exactly (KMIN-sample spacing = BLOCK/KMIN notes per block) folds notes at the block rate */
+#define RMIN 4           /* retriggers closer than RMIN samples on the same voice fuse in power */
 #define BUCKET_SAMP 96   /* absolute-clock coalescing bucket width (~2 ms @ 48 kHz) for high-NPS saturation */
 #define BUCKET_SCAN_CAP 512 /* hard scan cap per key per bucket before jumping to next bucket via lowerStart */
-#define MAX_KEY_TRIGS (BLOCK / KMIN) /* trigger() calls per key per block before folding the excess into kicks: one per KMIN samples, i.e. none in practice (a count cap here made a block-rate buzz) */
+#define MAX_KEY_TRIGS (2 * BLOCK / KMIN) /* trigger() calls per key per block before folding the excess into kicks: one per KMIN samples, i.e. none in practice (a count cap here made a block-rate buzz) */
 #define SPREAD_LEN 256   /* per-key Haas decorrelator ring length (power of two, ~5.3 ms @ 48 kHz) */
 #define EV_SCAN_CAP 16384 /* hard cap on non-note CC/GM events processed per block (CC-spam safety) */
 #define MAXWORK 16
@@ -107,7 +134,7 @@ typedef struct {
     uint8_t ch, sustHeld, sostHeld;
 } Slot; /* one voice group; t0/win: start (sample clock) and hold-off; k*: this block's kicks */
 typedef struct { int off; float a; } Kick; /* a note landing on a running voice: sample in the block, strength */
-typedef struct { int off, vel, fade, next, ch; float gain; double adv; const RegInfo *info; } Retrig; /* exact in-block voice replacement */
+typedef struct { int off, vel, fade, next, ch; float gain; double adv; const RegInfo *info; int pre; } Retrig; /* exact in-block voice replacement; pre = block offset at which the note being replaced ends (release it first), -1 = none */
 typedef struct {
     Slot s[MAXL];
     int head, n;
@@ -121,6 +148,7 @@ typedef struct {
     double basePitchTC;
     int quick, rhead, rtail;
     uint8_t baseLpActive;
+    long long last; /* sample clock of this voice's latest start or retrigger: its crossfade tail never outlasts the interval since then */
 } VT;
 typedef struct { int type, a, b; double d; void *p; SDL_sem *ack; } Cmd;
 enum { C_SEEK, C_PLAY, C_SONG, C_SF, C_POOL, C_STRIKE };
@@ -146,9 +174,9 @@ static struct {
     /* per-key "one voice sounds like many" DSP state (owned by a single thread when unsplit) */
     float spreadBuf[128][SPREAD_LEN]; int spreadIdx[128]; float keySpread[128], keySpreadLP[128];
     float transEnv[128], transLP[128];
-    /* adaptive load governor (real-time playback only; stays 0 in offline tests) */
-    int govLevel, effLayers, effMaxR, effTail, effCoal, effRmin, effDSP;
-    float fillRatio; int playBlocks, primed, govUp, govDown, govDwell, playTarget, calmBlocks; unsigned lastUnder; /* governor: ring fill at block start / target, adaptive ring target */
+    /* effective quality settings: fixed at full quality (set in poolSetup) */
+    int effLayers, effMaxR, effTail, effCoal, effRmin, effDSP;
+    int playBlocks, primed, playTarget, calmBlocks; unsigned lastUnder; /* adaptive ring target */
     long long clock; unsigned blk; /* frames rendered so far; block serial */
     int bn; double bpos, bspd, bend; /* song time and speed at the start of the block being built */
     float lim; /* event cutoff time for this block */
@@ -157,7 +185,7 @@ static struct {
     float synthStep[128], synthSlow[128], synthFast, synthGain[128];
     float drum, drumPend; int drumAt; uint32_t rng;
     /* limiter */
-    float dly[LA][2], nd[LA + 1]; double gsum, gm[LA]; float gr; int di, ni, gi; int nolimit;
+    float dly[LA][2], nd[LA + 1]; double gsum, gm[LA]; float gr; int di, ni, gi, limHold; int nolimit;
     /* output ring */
     float ring[RINGF * 2]; struct { double pos; float speed; } stamp[NSTAMP];
     atomic_uint wr, rd, flushGen, flushPos; unsigned rdl, cbGen;
@@ -445,7 +473,7 @@ static void voiceInitFromReg(struct tsf_voice *v, int key, int ch, int vel, floa
     tsf *f = E.sf;
     const ChState *c = &E.ch[ch & 15];
     struct tsf_region *rg = (struct tsf_region *)info->rg;
-    float fv = vel / 127.f;
+    float fv = velAmp(vel);
     float velGainDB = tsf_gainToDecibels(gain) - tsf_gainToDecibels(1.0f / fv);
     float baseGainDB = info->baseGainDB + velGainDB;
     v->region = rg; v->playingPreset = info->presetIdx; v->playingKey = key; v->playingChannel = ch & 15; v->playIndex = tag; v->heldSustain = 0;
@@ -490,7 +518,7 @@ static int voiceOnCh(int key, int ch, int vel, float gain, Slot *s, int delay, d
     if (!E.freeTop[key]) return 0;
     const KeyReg *kr = &E.presets[pi].keyReg[key];
     struct tsf_voice *base = f->voices + (size_t)key * E.V;
-    float fv = vel / 127.f;
+    float fv = velAmp(vel);
     int maxR = E.effMaxR > 0 && E.effMaxR < E.R ? E.effMaxR : E.R;
     for (int ri = 0; ri < kr->n && s->nv < maxR; ri++) {
         const RegInfo *info = kr->r[ri];
@@ -502,7 +530,7 @@ static int voiceOnCh(int key, int ch, int vel, float gain, Slot *s, int delay, d
         int vi = (int)(v - f->voices);
         E.actList[key][E.actLen[key]++] = loc;
         VT *vt = &E.vt[vi];
-        *vt = (VT){delay, -1, 1, 0, 0, fv * gain, 0.f, 0.f, 13500.f, 1.f, 0.0, 0, -1, -1, 0};
+        *vt = (VT){delay, -1, 1, 0, 0, fv * gain, 0.f, 0.f, 13500.f, 1.f, 0.0, 0, -1, -1, 0, E.clock + delay};
         voiceInitFromReg(v, key, s->ch, vel, gain, adv, s->tag, info, vt);
         s->v[s->nv++] = vi;
     }
@@ -654,7 +682,7 @@ static void poolSetup(void) {
         if (maxR > cap) maxR = cap;
     }
     E.R = maxR > MAXR ? MAXR : maxR;
-    E.effLayers = L; E.effMaxR = E.R; E.effTail = TAIL_MAX; E.effCoal = 0; E.effRmin = RMIN; E.effDSP = 1; E.govLevel = 0;
+    E.effLayers = L; E.effMaxR = E.R; E.effTail = TAIL_MAX; E.effCoal = 0; E.effRmin = RMIN; E.effDSP = 1;
     int V = E.vOverride ? E.vOverride : (L + (EXACT ? XV : 0)) * E.R;
     size_t n = 128 * (size_t)V; struct tsf_voice *nv = realloc(f->voices, n * sizeof *nv);
     if (nv) f->voices = nv;
@@ -670,43 +698,6 @@ static void poolSetup(void) {
         E.freeTop[k] = V; E.actLen[k] = 0;
     }
     for (int ch = 0; ch < 16; ch++) E.ch[ch].presetIdx = resolvePresetForCh(ch, &E.ch[ch]);
-}
-
-/* ---------- adaptive load governor ---------- */
-#define GOV_MAX 4
-static void govApply(int lvl) {
-    int L = E.layers, half = L / 2 < 2 ? (L < 2 ? L : 2) : L / 2, quarter = L / 4 < 2 ? (L < 2 ? L : 2) : L / 4;
-    int wasDSP = E.effDSP;
-    E.effMaxR = E.R; /* regions are never dropped: that would turn stereo pairs into one side */
-    switch (lvl) {
-    case 0:  E.effLayers = L;       E.effTail = TAIL_MAX; E.effCoal = 0;  E.effRmin = RMIN; E.effDSP = 1; break;
-    case 1:  E.effLayers = L;       E.effTail = 96;       E.effCoal = 0;  E.effRmin = 24;   E.effDSP = 0; break;
-    case 2:  E.effLayers = half;    E.effTail = 48;       E.effCoal = 0;  E.effRmin = 32;   E.effDSP = 0; break;
-    case 3:  E.effLayers = quarter; E.effTail = 24;       E.effCoal = 24; E.effRmin = 48;   E.effDSP = 0; break; /* retriggers merged beyond 2 kHz */
-    default: E.effLayers = quarter < 2 ? quarter : 2; E.effTail = 12; E.effCoal = 48; E.effRmin = 64; E.effDSP = 0; break; /* beyond 1 kHz */
-    }
-    if (wasDSP && !E.effDSP) for (int k = 0; k < 128; k++) resetKeyDSP(k); /* don't leave exciter/spread state behind */
-}
-static void updateGovernor(void) {
-    if (!E.th) { /* offline renders stay deterministic at full quality */
-        E.govLevel = 0; govApply(0); return;
-    }
-    if (E.primed) {
-        float f = E.fillRatio; /* ring fill when this block started, relative to the target */
-        if (E.govDwell > 0) E.govDwell--;
-        if (f < 0.15f) { /* about to run dry: two steps at once */
-            E.govUp = E.govDown = 0;
-            if (E.govLevel < GOV_MAX) { E.govLevel += 2; if (E.govLevel > GOV_MAX) E.govLevel = GOV_MAX; E.govDwell = 12; }
-        } else if (f < 0.5f) { /* still draining after rendering flat out */
-            E.govDown = 0;
-            if (++E.govUp >= 3 && E.govDwell == 0 && E.govLevel < GOV_MAX) { E.govLevel++; E.govDwell = 12; E.govUp = 0; }
-        } else {
-            E.govUp = 0;
-            if (f > 0.9f && ++E.govDown >= 96) { E.govDown = 0; if (E.govLevel > 0) { E.govLevel--; E.govDwell = 12; } } /* ~1 s of a full ring per step back */
-            else if (f <= 0.9f) E.govDown = 0;
-        }
-    }
-    govApply(E.govLevel);
 }
 
 /* ---------- triggering & O(log L) stealing ---------- */
@@ -835,16 +826,16 @@ static void krSwapRemove(KeyRing *r, int pick) {
 }
 
 /* queue an exact in-block replacement on voice `vi` (fuses retriggers closer than effRmin) */
-static void queueRetrig(int key, int vi, int ch, int off, int vel, float gain, double adv, int fade, const RegInfo *info) {
+static void queueRetrig(int key, int vi, int ch, int off, int vel, float gain, double adv, int fade, const RegInfo *info, int pre) {
     VT *t = &E.vt[vi];
     if (t->stop >= 0 && t->stop >= off) { t->stop = -1; t->quick = 0; }
     if (t->rtail >= 0) {
         Retrig *prev = &E.rb[key][t->rtail];
         if (E.rn[key] >= RMAX || (off >= prev->off && off - prev->off < E.effRmin)) {
-            float pa = prev->gain * (prev->vel / 127.f), na = gain * (vel / 127.f);
+            float pa = prev->gain * velAmp(prev->vel), na = gain * velAmp(vel);
             float tot = sqrtf(pa * pa + na * na);
             if (vel > prev->vel) { prev->vel = vel; prev->info = info; prev->ch = ch; }
-            float pfv = prev->vel / 127.f;
+            float pfv = velAmp(prev->vel);
             float ng = tot / (pfv > 0 ? pfv : 1.f);
             prev->gain = ng > GMAX ? GMAX : ng;
             if (off > prev->off && E.rn[key] >= RMAX) { prev->off = off; prev->adv = adv; }
@@ -855,7 +846,7 @@ static void queueRetrig(int key, int vi, int ch, int off, int vel, float gain, d
         return;
     }
     int idx = E.rn[key]++;
-    E.rb[key][idx] = (Retrig){off, vel, fade, -1, ch, gain, adv, info};
+    E.rb[key][idx] = (Retrig){off, vel, fade, -1, ch, gain, adv, info, pre};
     if (t->rtail >= 0) E.rb[key][t->rtail].next = idx; else t->rhead = idx;
     t->rtail = idx;
 }
@@ -863,7 +854,7 @@ static void queueRetrig(int key, int vi, int ch, int off, int vel, float gain, d
 static void fuseQuietReleased(int key, int effLayers) {
     KeyRing *r = &E.kr[key];
     if (r->n < 2) return;
-    int minN = E.govLevel >= 1 ? 2 : (effLayers > 4 ? effLayers / 2 : 4);
+    int minN = effLayers > 4 ? effLayers / 2 : 4;
     if (r->n < minN) return;
     int q1 = -1, q2 = -1;
     for (int i = 0; i < r->n; i++) {
@@ -904,6 +895,7 @@ static void fuseQuietReleased(int key, int effLayers) {
     slotQuick(b);
     E.keyMerged[key]++;
 }
+static inline int offsetOf(double sec);
 /* start a voice for one note at sample `delay` (abs: its place on the sample clock) */
 static int trigger(int key, int ch, int vel, float end, float gainIn, int delay, double adv, long long abs, int mergedAdd) {
     ch &= 15;
@@ -911,7 +903,7 @@ static int trigger(int key, int ch, int vel, float end, float gainIn, int delay,
     int pi = E.ch[ch].presetIdx;
     if (pi < 0 || pi >= E.npresets) return 0;
     if (E.ch[ch].gain <= 1e-6f) return 0; /* muted by CC7/CC11 = 0 */
-    float vn = vel / 127.f, g = gainIn > 0 ? gainIn : 1.f;
+    float vn = velAmp(vel), g = gainIn > 0 ? gainIn : 1.f;
     if (g > GMAX) g = GMAX;
     KeyRing *r = &E.kr[key]; float carry = 0;
     const KeyReg *kr = &E.presets[pi].keyReg[key]; const RegInfo *match[MAXR]; int need = 0;
@@ -944,6 +936,12 @@ static int trigger(int key, int ch, int vel, float end, float gainIn, int delay,
         int allFresh = o->nv > 0;
         for (int i = 0; i < o->nv; i++) if (slotValid(o, i) && !E.vt[o->v[i]].fresh) { allFresh = 0; break; }
         if (EXACT) allFresh = 0;
+        /* A steal must behave the same wherever the block edges fall. Free voices only reappear when reclaimKey() runs (block start), so
+           "use a free voice when there is one" made the first notes of every block fade the old voice one way and the rest another way:
+           an amplitude pattern repeating at the block rate (~94 Hz at BLOCK 512) that drowned out fast retriggers. When the stolen slot
+           already holds enough voices the note takes them over in place; free voices are only used to top up a slot that has too few. */
+        int ov = 0;
+        for (int i = 0; i < o->nv; i++) if (slotValid(o, i)) ov++;
         if (allFresh) {
             carry = slotLevel(o);
             for (int i = 0; i < o->nv; i++) if (slotValid(o, i)) E.sf->voices[o->v[i]].playingPreset = -1;
@@ -955,7 +953,7 @@ static int trigger(int key, int ch, int vel, float end, float gainIn, int delay,
 #endif
             reclaimKey(key);
             E.keyMerged[key] += 1 + mergedAdd;
-        } else if (E.freeTop[key] >= need) {
+        } else if (E.freeTop[key] >= need && ov < need) {
             /* Old voice still fades out smoothly via slotQuickAt; do not snowball its accumulated gain back into a fresh t=0 attack. */
             carry = 0.f;
             if (EXACT) {
@@ -975,13 +973,23 @@ static int trigger(int key, int ch, int vel, float end, float gainIn, int delay,
             /* Pool is strictly full: replace slot `o` IN-PLACE with bounded crossfade tail (clamped in voiceRenderMono).
                Do NOT feed `o`'s full accumulated gain back into a fresh t=0 attack (causes runaway +12 dB snowball). */
             int nrep = 0;
+            /* The note being replaced may already have ended (its end can lie in this block, before `delay`) without tend() having released it:
+               tend() runs after the whole block is ingested, and the VT holds a single `stop`, so a second steal of the same voice in one block
+               (voice life < BLOCK: fast repeats on a small layer count) or a steal before tend() overwrote that release. The voice then
+               sustained at full level until replaced; every voice began in the last note-length samples of a block did it, and the rest did it
+               whenever it was stolen twice per block: a level pattern locked to the block (~94 Hz at BLOCK 512). Queue the release with the
+               retrigger itself so each replacement carries its own. */
+            int pre = -1;
+            if (!o->rel && o->end <= (float)(E.bpos + (double)delay * E.bspd / RATE) && !E.ch[ch & 15].sustain && !o->sostHeld && !o->sustHeld) {
+                pre = offsetOf(o->end); if (pre > delay) pre = delay;
+            }
             for (int i = 0; i < o->nv; i++) {
                 if (!slotValid(o, i)) continue;
                 if (nrep < need) {
                     long long gap = abs - r->lastT0;
                     int tailCap = E.effTail > 0 ? E.effTail : TAIL_MAX;
                     int fade = gap >= tailCap / 2 ? tailCap : gap * 2 < FADE_MIN ? FADE_MIN : (int)gap * 2;
-                    queueRetrig(key, o->v[i], ch, delay, vel, g, adv, fade, match[nrep++]);
+                    queueRetrig(key, o->v[i], ch, delay, vel, g, adv, fade, match[nrep++], pre);
                 } else { VT *t = &E.vt[o->v[i]]; if (t->stop < 0 || delay < t->stop) { t->stop = delay; t->quick = FADE_MIN; } }
             }
             if (!nrep) return 0;
@@ -1196,12 +1204,12 @@ static void eventEx(int key, int ch, int vel, float gain, float end, double o, i
     Slot *last = newestSlot(key);
     if (!EXACT && last && !last->rel && abs - last->t0 < last->win && slotAlive(last)) {
         if (end > last->end) last->end = end;
-        kick(key, last, off, (vel / 127.f) * gain);
+        kick(key, last, off, velAmp(vel) * gain);
         return;
     }
     if (*trigsLeft <= 0 && last && !last->rel && slotAlive(last)) {
         if (end > last->end) last->end = end;
-        kick(key, last, off, (vel / 127.f) * gain);
+        kick(key, last, off, velAmp(vel) * gain);
         return;
     }
     int d = o <= 0 ? 0 : (int)ceil(o); if (d > E.bn - 1) d = E.bn - 1;
@@ -1211,7 +1219,7 @@ static void eventEx(int key, int ch, int vel, float gain, float end, double o, i
         last = newestSlot(key);
         if (last && !last->rel && slotAlive(last)) {
             if (end > last->end) last->end = end;
-            kick(key, last, off, (vel / 127.f) * gain);
+            kick(key, last, off, velAmp(vel) * gain);
         }
     }
 }
@@ -1239,7 +1247,7 @@ static void advanceKey(int key) {
     while (i < k->len && at(k, i)->s.sec < t1) {
         Note *q0 = at(k, i);
         double o0 = (q0->s.sec - E.bpos) * RATE / E.bspd;
-        /* Fast path: when load governor is idle and next note is far enough away, emit exact sub-sample onset. */
+        /* Fast path: when the next note is far enough away, emit exact sub-sample onset. */
         if (coalW == 0 && trigsLeft > 0) {
             Note *qNext = (i + 1 < k->len) ? at(k, i + 1) : NULL;
             if (!qNext || qNext->s.sec >= t1 || (qNext->s.sec - q0->s.sec) * RATE / E.bspd >= KMIN) {
@@ -1292,7 +1300,7 @@ static void advanceKey(int key) {
                     continue;
                 }
             }
-            float vn = v / 127.f;
+            float vn = velAmp(v);
             float e = END(q);
             if (!hasPitched) { firstO = (q->s.sec - E.bpos) * RATE / E.bspd; maxCh = ch; hasPitched = 1; }
             sumSq += (double)vn * vn;
@@ -1313,7 +1321,7 @@ static void advanceKey(int key) {
         }
         (void)bStart;
         if (hasPitched && maxVel > 0) {
-            float mvn = maxVel / 127.f;
+            float mvn = velAmp(maxVel);
             float gain = (float)sqrt(sumSq) / mvn;
             if (gain > GMAX) gain = GMAX;
             eventEx(key, maxCh, maxVel, gain, maxEnd, firstO, cnt > 1 ? cnt - 1 : 0, &trigsLeft);
@@ -1331,7 +1339,6 @@ static void runIngest(void) {
 }
 static void advance(int n) {
     E.bpos = E.pos; E.bspd = A.speed; E.drumPend = 0; E.drumAt = BLOCK; E.blk++;
-    updateGovernor();
     double t1 = E.pos + n * E.bspd / RATE;
     double lim = E.bpos + (n - 1) * E.bspd / RATE;
     E.bend = t1; E.lim = (float)lim;
@@ -1402,14 +1409,17 @@ static void renderSpanToOut(struct tsf_voice *v, float *mono, float *outL, float
         cur += c; len -= c;
     }
 }
-/* Bounded in-place retrigger: clamps fade length to `nextOff - cur` so total tail render cost per voice per block <= BLOCK + TAIL_MAX. */
+/* Bounded in-place retrigger: the fade is capped by the interval since this voice last started, so the tails of one voice never add up to more than BLOCK + TAIL_MAX samples of rendering per block. */
 static void applyRetrig(int id, int key, struct tsf_voice *v, VT *t, const Retrig *rg, float *outL, float *outR, int cur, int n, int nextOff) {
+    (void)nextOff;
     if (v->playingPreset != -1 && rg->fade > 0) {
         int fade = rg->fade > TAIL_MAX ? TAIL_MAX : rg->fade;
-        if (nextOff >= 0) {
-            int gap = nextOff - cur;
-            if (gap < fade) fade = gap;
-        }
+        /* Cap the tail by the time since this voice last started, a fact known right here. The old cap was the gap to the voice's NEXT
+           retrigger in this block, which the last retrigger of every block cannot see: it kept its full tail (48 instead of ~38 samples in a
+           fast stream), spilled into the next block, and made the level swell around every block edge, i.e. a ~94 Hz tone at BLOCK 512.
+           In a steady stream both caps are equal, and this one does not depend on where the block ends. */
+        long long gapPrev = E.clock + cur - t->last;
+        if (gapPrev < fade) fade = gapPrev < 0 ? 0 : (int)gapPrev;
         if (fade >= TAIL_MIN_RENDER) {
             struct tsf_voice old = *v;
             float tb[TAIL_MAX];
@@ -1433,13 +1443,14 @@ static void applyRetrig(int id, int key, struct tsf_voice *v, VT *t, const Retri
             }
         }
     }
+    t->last = E.clock + cur;
     voiceInitFromReg(v, key, rg->ch, rg->vel, rg->gain, rg->adv, v->playIndex, rg->info, t);
-    t->scale = (rg->vel / 127.f) * rg->gain;
+    t->scale = velAmp(rg->vel) * rg->gain;
     t->fresh = 0;
 }
 static void voiceRenderMono(int id, int key, struct tsf_voice *v, VT *t, const Kick *kb, float *mono, float *outL, float *outR, int n, float curPanL, float curPanR) {
     int cur = t->start, r = t->stop, ki = 0, kc = t->kcount, q = t->quick, ri = t->rhead;
-    const Kick *k = kb + t->kfirst; const Retrig *rb = E.rb[key];
+    const Kick *k = kb + t->kfirst; const Retrig *rb = E.rb[key]; int preri = -1;
     int useStereo = (v->panFactorLeft != curPanL || v->panFactorRight != curPanR);
     t->fresh = 0; t->start = 0; t->stop = -1; t->kcount = 0; t->quick = 0; t->rhead = t->rtail = -1;
     if (cur >= n && ri < 0) { t->start = cur - n; if (r >= 0) { t->stop = r > cur ? r - n : cur - n; t->quick = q; } return; }
@@ -1450,6 +1461,7 @@ static void voiceRenderMono(int id, int key, struct tsf_voice *v, VT *t, const K
         if (ki < kc) { int ko = k[ki].off > cur ? k[ki].off : cur; if (ko < ev) { ev = ko; kind = 2; } }
         if (r >= 0 && r < ev) { ev = r; kind = 1; }
         if (ri >= 0) { int ro = rb[ri].off > cur ? rb[ri].off : cur; if (ro < ev || (ro == ev && kind != 0)) { ev = ro; kind = 3; } }
+        if (ri >= 0 && ri != preri && rb[ri].pre >= 0) { int po = rb[ri].pre > cur ? rb[ri].pre : cur; if (po <= ev) { ev = po; kind = 4; } } /* 4 = release of the note this retrigger replaces */
         if (ev >= n && kind == 0) break;
         if (ev > cur) {
             if (v->playingPreset != -1) renderSpanToOut(v, mono, outL, outR, cur, ev - cur, useStereo);
@@ -1462,6 +1474,9 @@ static void voiceRenderMono(int id, int key, struct tsf_voice *v, VT *t, const K
             useStereo = (v->panFactorLeft != curPanL || v->panFactorRight != curPanR);
             ri = rb[ri].next;
             if (r >= 0 && r <= ev) { r = -1; q = 0; }
+        } else if (kind == 4) {
+            if (v->playingPreset != -1) tsf_voice_end(E.sf, v);
+            preri = ri;
         } else if (kind == 1) {
             if (v->playingPreset != -1) { if (q) voiceFade(v, q); else tsf_voice_end(E.sf, v); }
             r = -1; q = 0;
@@ -1655,14 +1670,16 @@ static void synth(float *mix, int n) { /* built-in fallback sound, one oscillato
 }
 /* volume, then a lookahead peak limiter */
 static void finish(float *o, int n) {
-    const float T = 0.9f, REL = 0.00025f;
+    const float T = 0.9f, REL = 1.f / (RATE * LIM_REL_MS / 1000.f); const int HOLD = RATE * LIM_HOLD_MS / 1000;
     for (int j = 0; j < n; j++) {
         float l = o[j * 2] * A.vol, r = o[j * 2 + 1] * A.vol;
         if (E.nolimit) { o[j * 2] = l; o[j * 2 + 1] = r; continue; }
         float pk = fmaxf(fabsf(l), fabsf(r)), need = pk > T ? T / pk : 1.f;
         E.nd[E.ni] = need; E.ni = E.ni == LA ? 0 : E.ni + 1;
         float gmin = 1; for (int k = 0; k <= LA; k++) if (E.nd[k] < gmin) gmin = E.nd[k];
-        float relax = E.gr + (1 - E.gr) * REL; E.gr = gmin < relax ? gmin : relax;
+        if (gmin <= E.gr && gmin < 1.f) { E.gr = gmin; E.limHold = HOLD; } /* a peak at least as demanding as the current gain: hold there */
+        else if (E.limHold > 0) E.limHold--;                                /* holding: no recovery yet */
+        else { float relax = E.gr + (1 - E.gr) * REL; E.gr = gmin < relax ? gmin : relax; }
         E.gsum += E.gr - E.gm[E.gi]; E.gm[E.gi] = E.gr; E.gi = E.gi == LA - 1 ? 0 : E.gi + 1;
         float g = (float)(E.gsum / LA), dl = E.dly[E.di][0], dr = E.dly[E.di][1];
         E.dly[E.di][0] = l; E.dly[E.di][1] = r; E.di = E.di == LA - 1 ? 0 : E.di + 1;
@@ -1750,8 +1767,8 @@ static int engineMain(void *arg) {
     (void)arg; Uint64 fq = SDL_GetPerformanceFrequency(), last = SDL_GetPerformanceCounter(); double owe = 0; static float scratch[1024 * 2];
     while (!atomic_load(&E.quit)) {
         applyCommands();
-        unsigned wr = atomic_load(&E.wr), rd = atomic_load(&E.rd), fill = wr - rd, target = E.playing ? (unsigned)E.playTarget : 768;
-        if (!E.playing) { E.primed = 0; E.playBlocks = 0; } else if (fill >= target || E.playBlocks >= 48) E.primed = 1; /* a machine too slow to ever fill the ring must still be judged: ~0.5 s of playing arms the governor */
+        unsigned wr = atomic_load(&E.wr), rd = atomic_load(&E.rd), fill = wr - rd, target = E.playing ? (unsigned)E.playTarget : IDLE_TARGET;
+        if (!E.playing) { E.primed = 0; E.playBlocks = 0; } else if (fill >= target || E.playBlocks >= 48) E.primed = 1; /* a machine too slow to ever fill the ring must still be judged: ~0.5 s of playing arms the underrun handling */
         unsigned under = atomic_load(&E.underruns);
         if (under != E.lastUnder) { /* the ring did run dry: buffer more from now on */
             E.lastUnder = under; E.calmBlocks = 0;
@@ -1764,8 +1781,7 @@ static int engineMain(void *arg) {
         unsigned i = wr & (RINGF - 1); int n = E.playing && E.song ? BLOCK : GRAIN; if (n > (int)(RINGF - i)) n = RINGF - i;
         if (fill + n <= RINGF && fill < target) {
             Uint64 a = SDL_GetPerformanceCounter();
-            E.fillRatio = target ? (float)fill / (float)target : 1.f;
-            if (E.govLevel == 0 && E.primed && ++E.calmBlocks >= 512) { E.calmBlocks = 0; if (E.playTarget > 2048) E.playTarget -= 256; } /* ~5 s calm: shrink the buffer again */
+            if (E.primed && ++E.calmBlocks >= 512) { E.calmBlocks = 0; if (E.playTarget > 2048) E.playTarget -= 256; } /* ~5 s calm: shrink the buffer again */
             for (int c = 0; c < n / GRAIN; c++) {
                 E.stamp[(wr / GRAIN + c) % NSTAMP].pos = E.pos + c * GRAIN * A.speed / RATE; E.stamp[(wr / GRAIN + c) % NSTAMP].speed = E.playing ? (float)A.speed : 0;
             }
@@ -1778,6 +1794,7 @@ static int engineMain(void *arg) {
     return 0;
 }
 static void audioInitCore(int threads) {
+    velInit();
     E.cm = SDL_CreateMutex(); E.done = SDL_CreateSemaphore(0);
     resetAllChannels();
     E.synthFast = powf(0.975f, 1.f / 8);
