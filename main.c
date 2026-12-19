@@ -255,21 +255,24 @@ static void seek(double t) {
     for (int i = 0; i < 128; i++) { A.next[i] = song ? lowerStart(&song->k[i], (float)A.pos) : 0; A.held[i] = 0; A.amp[i] = 0; }
     SDL_UnlockAudioDevice(dev);
 }
-static int spareVoices(void) { /* free slots in the SoundFont voice pool */
-    int n = 0; for (struct tsf_voice *v = sf->voices, *e = v + sf->voiceNum; v != e; v++) n += v->playingPreset == -1; return n;
+/* One setting sizes everything: Voices/key = layers a key may stack, and the SoundFont pool is 128 x that.
+   (Call with the audio device locked.) */
+static void setPool(int perKey) {
+    A.maxLayers = perKey;
+    int n = perKey * 128; if (!sf || n == sf->voiceNum) return;
+    struct tsf_voice *v = realloc(sf->voices, n * sizeof *v); if (!v) return;
+    for (int i = sf->voiceNum; i < n; i++) v[i].playingPreset = -1;
+    sf->voices = v; sf->voiceNum = sf->maxVoiceNum = n; /* shrinking cuts off any voices past the new end */
 }
 static void release(int key) { tsf_note_off(sf, 0, key); A.layers[key] = 0; }
-/* Start voices for a key. Layers are capped by how much of the pool is still free (and by the L setting);
-   if the key is already full it is restarted instead of stacking more. */
-static void sound(int key, int count, int vel, int *spare) {
-    float v = vel / 127.f;
-    int cap = *spare / 32; cap = cap < 1 ? 1 : cap > A.maxLayers ? A.maxLayers : cap;
-    int want = count < cap ? count : cap;
+/* Start voices for a key: stack up to Voices/key of them; a full key is restarted instead of stacking more. */
+static void sound(int key, int count, int vel) {
+    float v = vel / 127.f; int want = count < A.maxLayers ? count : A.maxLayers;
     A.amp[key] = 0.18f * v * v * sqrtf((float)want); /* built-in synth: layers add loudness */
     if (!sf) return;
-    if (A.layers[key] + want > cap) release(key);
+    if (A.layers[key] + want > A.maxLayers) release(key);
     for (int i = 0; i < want; i++) tsf_note_on(sf, 0, key, v);
-    A.layers[key] += want; *spare -= want * 2; /* a SoundFont note usually takes about two voices */
+    A.layers[key] += want;
 }
 /* Read every note that starts on this key before t1. Past the budget, notes are skipped (the picture still shows them all). */
 static void gather(int key, double t1, double *budget, int *count, int *vel, int *drum) {
@@ -287,11 +290,11 @@ static void gather(int key, double t1, double *budget, int *count, int *vel, int
 }
 static void advance(int n) { /* move the song forward one block and start whatever begins in it */
     double t1 = A.pos + n * A.speed / RATE, budget = 15000000.0 * n * A.speed / RATE; /* 15 million notes per second */
-    static unsigned rot; int spare = sf ? spareVoices() : 0;
+    static unsigned rot;
     for (int kk = 0; kk < 128; kk++) {
         int key = (kk + rot) & 127, count = 0, vel = 0, drum = 0; /* start key moves each block so no pitch is favoured */
         gather(key, t1, &budget, &count, &vel, &drum);
-        if (count) sound(key, count, vel, &spare);
+        if (count) sound(key, count, vel);
         if (drum && drum / 127.f * 0.1f > A.drum) A.drum = drum / 127.f * 0.1f;
         A.down[key] = A.held[key] > t1;
     }
@@ -308,6 +311,13 @@ static void synth(float *mix, int n) { /* built-in fallback sound, one oscillato
         A.phase[key] = ph; A.amp[key] = a;
     }
 }
+static void finish(float *o, int n) { /* volume, then a soft limiter shared by both sound paths so stacked voices never clip */
+    for (int j = 0; j < n; j++) {
+        float l = o[j * 2] * A.vol, r = o[j * 2 + 1] * A.vol, m = fmaxf(fabsf(l), fabsf(r));
+        if (m * A.lim > 0.9f) A.lim = 0.9f / m; else A.lim += (1 - A.lim) * 0.0002f;
+        o[j * 2] = l * A.lim; o[j * 2 + 1] = r * A.lim;
+    }
+}
 static void audio(void *u, Uint8 *out, int bytes) {
     (void)u; float *f = (float *)out; int frames = bytes / 8;
     for (int off = 0; off < frames; off += BLOCK) {
@@ -316,16 +326,14 @@ static void audio(void *u, Uint8 *out, int bytes) {
         if (sf) {
             for (int k = 0; k < 128; k++) if (A.layers[k] && !A.down[k] && !A.live[k]) release(k);
             tsf_render_float(sf, o, n, 0);
-            for (int j = 0; j < n * 2; j++) o[j] *= A.vol;
-            continue;
+        } else {
+            float mix[BLOCK] = {0}; synth(mix, n);
+            for (int j = 0; j < n; j++) { /* drum noise */
+                if (A.drum > 0.0002f) { A.rng ^= A.rng << 13; A.rng ^= A.rng >> 17; A.rng ^= A.rng << 5; mix[j] += ((A.rng & 0xFFFF) / 32768.f - 1) * A.drum; A.drum *= 0.996f; }
+                o[j * 2] = o[j * 2 + 1] = mix[j];
+            }
         }
-        float mix[BLOCK] = {0}; synth(mix, n);
-        for (int j = 0; j < n; j++) { /* drum noise, volume and a soft limiter */
-            if (A.drum > 0.0002f) { A.rng ^= A.rng << 13; A.rng ^= A.rng >> 17; A.rng ^= A.rng << 5; mix[j] += ((A.rng & 0xFFFF) / 32768.f - 1) * A.drum; A.drum *= 0.996f; }
-            float v = mix[j] * A.vol, m = fabsf(v) * A.lim;
-            if (m > 0.9f) A.lim = 0.9f / fabsf(v); else A.lim += (1 - A.lim) * 0.0002f;
-            o[j * 2] = o[j * 2 + 1] = v * A.lim;
-        }
+        finish(o, n);
     }
 }
 static void strike(int key, int on) {
@@ -480,6 +488,17 @@ static void commas(uint64_t v, char *out) {
     for (int i = 0; i < n; i++) { if (i && (n - i) % 3 == 0) out[j++] = ','; out[j++] = t[i]; } out[j] = 0;
 }
 
+/* Voices-per-key input box: click it (or press L), type a number, Enter to apply, Esc to cancel */
+static char vbuf[8]; static int editing, fresh;
+static void editBegin(void) { snprintf(vbuf, sizeof vbuf, "%d", A.maxLayers); editing = fresh = 1; SDL_StartTextInput(); }
+static void editEnd(int commit) {
+    if (commit && vbuf[0]) { int v = atoi(vbuf); v = v < 1 ? 1 : v > 64 ? 64 : v; SDL_LockAudioDevice(dev); setPool(v); SDL_UnlockAudioDevice(dev); }
+    editing = 0; SDL_StopTextInput();
+}
+static void editType(const char *s) {
+    for (; *s; s++) if (*s >= '0' && *s <= '9') { if (fresh) { vbuf[0] = 0; fresh = 0; } size_t n = strlen(vbuf); if (n < 2) { vbuf[n] = *s; vbuf[n + 1] = 0; } }
+}
+
 int main(int argc, char **argv) {
     SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2");
     if (SDL_Init(SDL_INIT_VIDEO)) { SDL_ShowSimpleMessageBox(16, "Error", SDL_GetError(), NULL); return 1; }
@@ -511,9 +530,16 @@ int main(int argc, char **argv) {
         SDL_Event e; int openReq = 0, sfReq = 0;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) run = 0;
+            else if (e.type == SDL_TEXTINPUT) { if (editing) editType(e.text.text); }
             else if (e.type == SDL_DROPFILE) { startLoad(e.drop.file); SDL_free(e.drop.file); }
             else if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
                 int down = e.type == SDL_KEYDOWN; SDL_Keycode k = e.key.keysym.sym;
+                if (editing) { /* the box owns the keyboard: no piano or shortcuts */
+                    if (down && (k == SDLK_RETURN || k == SDLK_KP_ENTER)) editEnd(1);
+                    else if (down && k == SDLK_ESCAPE) editEnd(0);
+                    else if (down && k == SDLK_BACKSPACE) { if (fresh) { vbuf[0] = 0; fresh = 0; } else if (vbuf[0]) vbuf[strlen(vbuf) - 1] = 0; }
+                    continue;
+                }
                 for (int i = 0; i < 13; i++) if (e.key.keysym.scancode == piano[i] && !e.key.repeat) strike(octave + i, down);
                 if (!down) continue;
                 if (k == SDLK_ESCAPE) run = 0;
@@ -533,7 +559,7 @@ int main(int argc, char **argv) {
                 else if ((k == SDLK_SEMICOLON && A.minVel > 0) || (k == SDLK_QUOTE && A.minVel < 126)) {
                     SDL_LockAudioDevice(dev); A.minVel += k == SDLK_QUOTE ? 1 : -1; SDL_UnlockAudioDevice(dev); seek(A.pos);
                 }
-                else if (k == SDLK_l) { SDL_LockAudioDevice(dev); A.maxLayers = A.maxLayers >= 8 ? 1 : A.maxLayers * 2; SDL_UnlockAudioDevice(dev); }
+                else if (k == SDLK_l) editBegin();
                 else if (k == SDLK_p) { A.drums = !A.drums; seek(A.pos); }
                 else if (k == SDLK_i) dimSilent = !dimSilent;
                 else if (k == SDLK_t) byTrack = !byTrack;
@@ -544,7 +570,10 @@ int main(int argc, char **argv) {
                 mx = mx * W / (lw ? lw : 1); my = my * H / (lh ? lh : 1);
                 if (e.type == SDL_MOUSEBUTTONUP) { barDrag = 0; if (mouseKey >= 0) strike(mouseKey, 0); mouseKey = -1; }
                 if (e.type == SDL_MOUSEBUTTONDOWN) {
-                    if (my < barH) { if (mx < 70 * ui) openReq = 1; else barDrag = mx >= W - SIZEW * ui ? 2 : 1; }
+                    int inBox = mx >= W - 272 * ui && mx < W - 136 * ui && my >= barH + 4 * ui && my < barH + 26 * ui;
+                    if (editing && !inBox) editEnd(1);
+                    if (inBox) { if (!editing) editBegin(); }
+                    else if (my < barH) { if (mx < 70 * ui) openReq = 1; else barDrag = mx >= W - SIZEW * ui ? 2 : 1; }
                     else if (mx > W - 130 * ui && my < barH + 30 * ui) sfReq = 1;
                     else if (my >= rollBot) { mouseKey = mx * 128 / W; if (mouseKey > 127) mouseKey = 127; strike(mouseKey, 1); }
                 }
@@ -555,7 +584,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (sfReq) { char p[4096]; sfMode = 1; int got = openDialog(p, sizeof p); sfMode = 0; if (got) { tsf *n = tsf_load_filename(p); if (n) { tsf_set_output(n, TSF_STEREO_INTERLEAVED, RATE, -10); tsf_set_max_voices(n, 512); SDL_LockAudioDevice(dev); tsf_close(sf); sf = n; memset(A.layers, 0, sizeof A.layers); SDL_UnlockAudioDevice(dev); } else SDL_ShowSimpleMessageBox(16, "SoundFont", "Could not load it", win); } }
+        if (sfReq) { char p[4096]; sfMode = 1; int got = openDialog(p, sizeof p); sfMode = 0; if (got) { tsf *n = tsf_load_filename(p); if (n) { tsf_set_output(n, TSF_STEREO_INTERLEAVED, RATE, -10); tsf_set_max_voices(n, A.maxLayers * 128); SDL_LockAudioDevice(dev); tsf_close(sf); sf = n; memset(A.layers, 0, sizeof A.layers); SDL_UnlockAudioDevice(dev); } else SDL_ShowSimpleMessageBox(16, "SoundFont", "Could not load it", win); } }
         if (openReq) { char path[4096]; if (openDialog(path, sizeof path)) startLoad(path); }
         int st = SDL_AtomicGet(&loadState);
         if (st == 2) {
@@ -621,6 +650,13 @@ int main(int argc, char **argv) {
             rect(tx, 14 * ui, tw, 3 * ui, 0x4A5268);
             rect(tx + (int)(v * tw) - 4 * ui, 6 * ui, 8 * ui, 19 * ui, 0x4DA3FF);
         }
+        { /* voices-per-key box */
+            int x = W - 272 * ui, y = barH + 4 * ui;
+            rect(x, y, 130 * ui, 22 * ui, editing ? 0x4DA3FF : 0x2D3446); rect(x + ui, y + ui, 128 * ui, 20 * ui, 0x0B0D12);
+            text(x + 6 * ui, y + 3 * ui, "Voices/key", 0xC9D1E0, ui);
+            char v[16]; if (editing) snprintf(v, sizeof v, "%s_", vbuf); else snprintf(v, sizeof v, "%d", A.maxLayers);
+            text(x + 88 * ui, y + 3 * ui, v, editing ? 0xFFFFFF : 0xFFC94D, ui);
+        }
         rect(W - 130 * ui, barH + 4 * ui, 124 * ui, 22 * ui, 0x2D3446);
         text(W - 120 * ui, barH + 7 * ui, "Add your SF!", 0xFFFFFF, ui);
         if (!song && SDL_AtomicGet(&loadState) != 1) { /* start screen */
@@ -631,7 +667,7 @@ int main(int argc, char **argv) {
         else if (loadErr[0]) text(W / 2 - (int)strlen(loadErr) * 8 * ui, H / 2, loadErr, 0xFF6B6B, 2 * ui);
         if (help || (!song && SDL_AtomicGet(&loadState) != 1)) {
             static const char *H_[] = {"Space  play / pause      R  restart", "Left/Right  skip 5s      Up/Down  note size", "- =  speed               [ ]  volume",
-                "T  colour by track/channel", "F or F11  fullscreen     Esc  quit", "Play piano: Z S X D C V G B H N J M ,", "PageUp/PageDown  octave   or click keys", "; '  silent-note limit     P  drums", "I  dim silent notes     L  voices per key (1/2/4/8)"};
+                "T  colour by track/channel", "F or F11  fullscreen     Esc  quit", "Play piano: Z S X D C V G B H N J M ,", "PageUp/PageDown  octave   or click keys", "; '  silent-note limit     P  drums", "I  dim silent notes     L  voices per key (pool = 128 x)"};
             for (int i = 0; i < 9; i++) text(W / 2 - 160 * ui, H / 4 + i * 22 * ui, H_[i], 0xC9D1E0, ui);
         }
         SDL_UnlockTexture(tex);
