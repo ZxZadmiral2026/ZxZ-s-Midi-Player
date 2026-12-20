@@ -10,7 +10,11 @@
 
 CC       ?= cc
 CFLAGS   ?= -O3
-SRC      := main.c font.h tsf.h
+#SRC      := main.c font.h tsf.h song.h events.h midi_load.h audio.h \
+#            audio_config.h audio_midi.h audio_pool.h audio_steal.h \
+#            audio_render.h draw_cpu.h ui.h
+SRC	   := $(wildcard audio/*.h) $(wildcard midi/*.h) $(wildcard render/*.h)
+
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null || sdl2-config --cflags 2>/dev/null)
 SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || sdl2-config --libs 2>/dev/null)
 

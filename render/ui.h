@@ -1,0 +1,681 @@
+/* ui.h - File dialogs, input handling, clock smoothing, HUD rendering, and screenshot hook. */
+#ifndef APLUS_UI_H
+#define APLUS_UI_H
+
+#include <SDL.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <commdlg.h>
+#endif
+#include "../midi/song.h"
+#include "../midi/midi_load.h"
+#include "../audio/audio.h"
+#include "draw_cpu.h"
+
+typedef struct {
+    char buffer[8];
+    int editing;
+    int replaceOnNextDigit;
+} VoicesInputBox;
+
+typedef struct {
+    SDL_Window *window;
+    SDL_Renderer *renderer;
+    SDL_Texture *cpuTexture;
+    SDL_AudioDeviceID audioDevice;
+
+    Song *song;
+    double spanSec;
+    int colorByTrack;
+    int running;
+    int showHelp;
+    int mouseKey;
+    int barDragMode; /* 0 = none, 1 = seek bar, 2 = note size slider */
+    int keyboardOctave;
+    int openMidiRequested;
+    int openSfRequested;
+
+    /* Frame & clock smoothing */
+    double fps;
+    Uint64 perfFreq;
+    Uint64 prevCounter;
+    Uint64 lastAudioChangeCounter;
+    double lastAudioPos;
+    double shownPos;
+    long testFrame;
+    int testQuitFrames;
+
+    VoicesInputBox voicesBox;
+} AppState;
+
+static int openNativeFileDialog(int isSoundFont, char *outPath, int outSize) {
+#ifdef _WIN32
+    wchar_t widePath[4096] = {0};
+    OPENFILENAMEW dialog = {0};
+    dialog.lStructSize = sizeof dialog;
+    dialog.lpstrFilter = isSoundFont
+        ? L"SoundFont files\0*.sf2\0"
+        : L"MIDI files\0*.mid;*.midi\0All files\0*.*\0";
+    dialog.lpstrFile = widePath;
+    dialog.nMaxFile = 4096;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&dialog) &&
+           WideCharToMultiByte(CP_UTF8, 0, widePath, -1, outPath, outSize, NULL, NULL);
+#elif defined(__APPLE__)
+    (void)isSoundFont;
+    FILE *pipe = popen("osascript -e 'POSIX path of (choose file with prompt \"Open a MIDI file\")' 2>/dev/null", "r");
+    if (!pipe) {
+        return 0;
+    }
+    int ok = (fgets(outPath, outSize, pipe) != NULL);
+    pclose(pipe);
+    if (ok) {
+        outPath[strcspn(outPath, "\n")] = '\0';
+    }
+    return ok && outPath[0] != '\0';
+#else
+    const char *cmd = NULL;
+    if (system("command -v zenity >/dev/null 2>&1") == 0) {
+        cmd = isSoundFont
+            ? "zenity --file-selection --title='Open a SoundFont' --file-filter='SoundFont | *.sf2 *.SF2' 2>/dev/null"
+            : "zenity --file-selection --title='Open a MIDI file' --file-filter='MIDI files | *.mid *.midi *.MID *.MIDI' --file-filter='All files | *' 2>/dev/null";
+    } else if (system("command -v kdialog >/dev/null 2>&1") == 0) {
+        cmd = isSoundFont
+            ? "kdialog --getopenfilename . '*.sf2 *.SF2|SoundFont' 2>/dev/null"
+            : "kdialog --getopenfilename . '*.mid *.midi *.MID *.MIDI|MIDI files' 2>/dev/null";
+    }
+    if (!cmd) {
+        SDL_ShowSimpleMessageBox(
+            SDL_MESSAGEBOX_INFORMATION,
+            "No file picker found",
+            "Install zenity or kdialog to use the Open button.\nYou can also drag a file onto the window or pass it on the command line.",
+            NULL
+        );
+        return 0;
+    }
+    FILE *pipe = popen(cmd, "r");
+    if (!pipe) {
+        return 0;
+    }
+    int ok = (fgets(outPath, outSize, pipe) != NULL);
+    pclose(pipe);
+    if (ok) {
+        outPath[strcspn(outPath, "\n")] = '\0';
+    }
+    return ok && outPath[0] != '\0';
+#endif
+}
+
+static void startSongLoad(AppState *app, const char *path) {
+    if (SDL_AtomicGet(&loadState) == 1) {
+        return;
+    }
+    snprintf(loadFilePath, sizeof loadFilePath, "%s", path);
+
+    /* Release the previous song first so two large files never overlap in memory. */
+    Song *oldSong = app->song;
+    app->song = NULL;
+    audioSetSong(NULL, 0);
+    songGeneration++;
+    freeSong(oldSong);
+
+    SDL_AtomicSet(&loadPercent, 0);
+    SDL_AtomicSet(&loadState, 1);
+    SDL_Thread *thread = SDL_CreateThread(midiLoaderThread, "load", NULL);
+    if (thread) {
+        SDL_DetachThread(thread);
+    } else {
+        SDL_AtomicSet(&loadState, 0);
+    }
+}
+
+static void voicesBoxBegin(VoicesInputBox *box) {
+    snprintf(box->buffer, sizeof box->buffer, "%d", audioSettings.maxLayers);
+    box->editing = 1;
+    box->replaceOnNextDigit = 1;
+    SDL_StartTextInput();
+}
+
+static void voicesBoxEnd(VoicesInputBox *box, int commit) {
+    if (commit && box->buffer[0] != '\0') {
+        int value = atoi(box->buffer);
+        if (value < 1) value = 1;
+        if (value > MAXL) value = MAXL;
+        audioSetLayers(value);
+    }
+    box->editing = 0;
+    SDL_StopTextInput();
+}
+
+static void voicesBoxType(VoicesInputBox *box, const char *text) {
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9') {
+            continue;
+        }
+        if (box->replaceOnNextDigit) {
+            box->buffer[0] = '\0';
+            box->replaceOnNextDigit = 0;
+        }
+        size_t len = strlen(box->buffer);
+        if (len < 4) {
+            box->buffer[len] = *text;
+            box->buffer[len + 1] = '\0';
+        }
+    }
+}
+
+static void voicesBoxBackspace(VoicesInputBox *box) {
+    if (box->replaceOnNextDigit) {
+        box->buffer[0] = '\0';
+        box->replaceOnNextDigit = 0;
+    } else if (box->buffer[0] != '\0') {
+        box->buffer[strlen(box->buffer) - 1] = '\0';
+    }
+}
+
+static void initFallbackWaveTable(void) {
+    for (int i = 0; i < 2048; i++) {
+        double angle = i * 6.283185307 / 2048.0;
+        double sample = sin(angle)
+                      + 0.45 * sin(2.0 * angle)
+                      + 0.22 * sin(3.0 * angle)
+                      + 0.10 * sin(4.0 * angle)
+                      + 0.05 * sin(6.0 * angle);
+        fallbackWaveTable[i] = (float)(sample / 1.4);
+    }
+}
+
+static int ensureWindowBuffers(AppState *app) {
+    int winW, winH;
+    SDL_GetRendererOutputSize(app->renderer, &winW, &winH);
+    if (winW < 320) winW = 320;
+    if (winH < 240) winH = 240;
+
+    if (app->cpuTexture && winW == canvas.width && winH == canvas.height) {
+        return 1;
+    }
+
+    canvas.width = winW;
+    canvas.height = winH;
+    if (app->cpuTexture) {
+        SDL_DestroyTexture(app->cpuTexture);
+    }
+    app->cpuTexture = SDL_CreateTexture(
+        app->renderer,
+        SDL_PIXELFORMAT_ARGB8888,
+        SDL_TEXTUREACCESS_STREAMING,
+        winW, winH
+    );
+    return 1;
+}
+
+static void handleKeyEvent(AppState *app, const SDL_KeyboardEvent *ev) {
+    static const SDL_Scancode PIANO_KEYS[13] = {
+        SDL_SCANCODE_Z, SDL_SCANCODE_S, SDL_SCANCODE_X, SDL_SCANCODE_D,
+        SDL_SCANCODE_C, SDL_SCANCODE_V, SDL_SCANCODE_G, SDL_SCANCODE_B,
+        SDL_SCANCODE_H, SDL_SCANCODE_N, SDL_SCANCODE_J, SDL_SCANCODE_M,
+        SDL_SCANCODE_COMMA
+    };
+
+    int isDown = (ev->type == SDL_KEYDOWN);
+    SDL_Keycode key = ev->keysym.sym;
+
+    if (app->voicesBox.editing) {
+        if (isDown && (key == SDLK_RETURN || key == SDLK_KP_ENTER)) {
+            voicesBoxEnd(&app->voicesBox, 1);
+        } else if (isDown && key == SDLK_ESCAPE) {
+            voicesBoxEnd(&app->voicesBox, 0);
+        } else if (isDown && key == SDLK_BACKSPACE) {
+            voicesBoxBackspace(&app->voicesBox);
+        }
+        return;
+    }
+
+    for (int i = 0; i < 13; i++) {
+        if (ev->keysym.scancode == PIANO_KEYS[i] && !ev->repeat) {
+            audioStrikeKey(app->keyboardOctave + i, isDown);
+        }
+    }
+    if (!isDown) {
+        return;
+    }
+
+    switch (key) {
+    case SDLK_ESCAPE:
+        app->running = 0;
+        break;
+    case SDLK_o:
+        app->openMidiRequested = 1;
+        break;
+    case SDLK_SPACE:
+        if (app->song) {
+            if (!audioIsPlaying() && audioGetPosition() >= app->song->lengthSec) {
+                audioSeek(-1.0);
+            }
+            audioPlay(!audioIsPlaying());
+        }
+        break;
+    case SDLK_r:
+        audioSeek(-1.0);
+        break;
+    case SDLK_LEFT:
+        audioSeek(audioGetPosition() - 5.0);
+        break;
+    case SDLK_RIGHT:
+        audioSeek(audioGetPosition() + 5.0);
+        break;
+    case SDLK_UP:
+        app->spanSec /= 1.25;
+        if (app->spanSec < 0.1) app->spanSec = 0.1;
+        break;
+    case SDLK_DOWN:
+        app->spanSec *= 1.25;
+        if (app->spanSec > 16.0) app->spanSec = 16.0;
+        break;
+    case SDLK_MINUS:
+        if (audioSettings.speed > 0.15) audioSettings.speed -= 0.1;
+        break;
+    case SDLK_EQUALS:
+        if (audioSettings.speed < 3.95) audioSettings.speed += 0.1;
+        break;
+    case SDLK_LEFTBRACKET:
+        if (audioSettings.volume > 0.05f) audioSettings.volume -= 0.1f;
+        break;
+    case SDLK_RIGHTBRACKET:
+        if (audioSettings.volume < 1.45f) audioSettings.volume += 0.1f;
+        break;
+    case SDLK_PAGEDOWN:
+        if (app->keyboardOctave > 24) app->keyboardOctave -= 12;
+        break;
+    case SDLK_PAGEUP:
+        if (app->keyboardOctave < 96) app->keyboardOctave += 12;
+        break;
+    case SDLK_SEMICOLON:
+        if (audioSettings.minVelocity > 0) {
+            audioSettings.minVelocity--;
+            audioReseek();
+        }
+        break;
+    case SDLK_QUOTE:
+        if (audioSettings.minVelocity < 126) {
+            audioSettings.minVelocity++;
+            audioReseek();
+        }
+        break;
+    case SDLK_l:
+        voicesBoxBegin(&app->voicesBox);
+        break;
+    case SDLK_p:
+        audioSettings.drumsEnabled = !audioSettings.drumsEnabled;
+        audioReseek();
+        break;
+    case SDLK_i:
+        dimSilentNotes = !dimSilentNotes;
+        break;
+    case SDLK_t:
+        app->colorByTrack = !app->colorByTrack;
+        break;
+    case SDLK_F1:
+        app->showHelp = !app->showHelp;
+        break;
+    case SDLK_F11:
+    case SDLK_f: {
+        Uint32 flags = SDL_GetWindowFlags(app->window);
+        SDL_SetWindowFullscreen(app->window,
+                                (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void handleMouseEvent(AppState *app, const SDL_Event *ev, int uiScale, int barH, int rollBot) {
+    int mx, my, winW, winH;
+    Uint32 buttons = SDL_GetMouseState(&mx, &my);
+    SDL_GetWindowSize(app->window, &winW, &winH);
+    mx = mx * canvas.width / (winW ? winW : 1);
+    my = my * canvas.height / (winH ? winH : 1);
+
+    if (ev->type == SDL_MOUSEBUTTONUP) {
+        app->barDragMode = 0;
+        if (app->mouseKey >= 0) {
+            audioStrikeKey(app->mouseKey, 0);
+            app->mouseKey = -1;
+        }
+    } else if (ev->type == SDL_MOUSEBUTTONDOWN) {
+        int inVoicesBox = (mx >= canvas.width - 272 * uiScale &&
+                           mx < canvas.width - 136 * uiScale &&
+                           my >= barH + 4 * uiScale &&
+                           my < barH + 26 * uiScale);
+        if (app->voicesBox.editing && !inVoicesBox) {
+            voicesBoxEnd(&app->voicesBox, 1);
+        }
+        if (inVoicesBox) {
+            if (!app->voicesBox.editing) {
+                voicesBoxBegin(&app->voicesBox);
+            }
+        } else if (my < barH) {
+            if (mx < 70 * uiScale) {
+                app->openMidiRequested = 1;
+            } else {
+                app->barDragMode = (mx >= canvas.width - SIZE_SLIDER_WIDTH * uiScale) ? 2 : 1;
+            }
+        } else if (mx > canvas.width - 130 * uiScale && my < barH + 30 * uiScale) {
+            app->openSfRequested = 1;
+        } else if (my >= rollBot) {
+            int key = mx * 128 / canvas.width;
+            if (key > 127) key = 127;
+            app->mouseKey = key;
+            audioStrikeKey(key, 1);
+        }
+    }
+
+    if (app->barDragMode == 1 && (buttons & SDL_BUTTON_LMASK) && app->song) {
+        double frac = (double)(mx - 70 * uiScale) / (canvas.width - (70 + SIZE_SLIDER_WIDTH) * uiScale);
+        audioSeek(app->song->lengthSec * frac);
+    }
+    if (app->barDragMode == 2 && (buttons & SDL_BUTTON_LMASK)) {
+        double norm = (double)(mx - (canvas.width - (SIZE_SLIDER_WIDTH - 62) * uiScale)) /
+                      ((SIZE_SLIDER_WIDTH - 74) * uiScale);
+        if (norm < 0.0) norm = 0.0;
+        if (norm > 1.0) norm = 1.0;
+        app->spanSec = 16.0 * pow(0.1 / 16.0, norm);
+    }
+}
+
+static void pollAppEvents(AppState *app, int uiScale, int barH, int rollBot) {
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_QUIT) {
+            app->running = 0;
+        } else if (ev.type == SDL_TEXTINPUT) {
+            if (app->voicesBox.editing) {
+                voicesBoxType(&app->voicesBox, ev.text.text);
+            }
+        } else if (ev.type == SDL_DROPFILE) {
+            startSongLoad(app, ev.drop.file);
+            SDL_free(ev.drop.file);
+        } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
+            handleKeyEvent(app, &ev.key);
+        } else if (ev.type == SDL_MOUSEBUTTONDOWN ||
+                   ev.type == SDL_MOUSEBUTTONUP ||
+                   ev.type == SDL_MOUSEMOTION) {
+            handleMouseEvent(app, &ev, uiScale, barH, rollBot);
+        }
+    }
+}
+
+static void processPendingRequests(AppState *app) {
+    if (app->openSfRequested) {
+        app->openSfRequested = 0;
+        char path[4096];
+        if (openNativeFileDialog(1, path, sizeof path)) {
+            tsf *sf = tsf_load_filename(path);
+            if (sf) {
+                tsf_set_output(sf, TSF_STEREO_INTERLEAVED, RATE, -10.f);
+                audioSetSoundFont(sf);
+            } else {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SoundFont", "Could not load it", app->window);
+            }
+        }
+    }
+
+    if (app->openMidiRequested) {
+        app->openMidiRequested = 0;
+        char path[4096];
+        if (openNativeFileDialog(0, path, sizeof path)) {
+            startSongLoad(app, path);
+        }
+    }
+
+    int state = SDL_AtomicGet(&loadState);
+    if (state == 2) {
+        songGeneration++;
+        freeSong(app->song);
+        app->song = pendingLoadedSong;
+        pendingLoadedSong = NULL;
+        audioSetSong(app->song, 1);
+
+        const char *basename = loadFilePath;
+        for (const char *p = loadFilePath; *p; p++) {
+            if (*p == '/' || *p == '\\') {
+                basename = p + 1;
+            }
+        }
+        snprintf(currentSongName, sizeof currentSongName, "%.120s", basename);
+        loadError[0] = '\0';
+        SDL_AtomicSet(&loadState, 0);
+    } else if (state == 3) {
+        SDL_AtomicSet(&loadState, 0);
+    }
+}
+
+/* Smooth display clock: track audio playback position and interpolate between callbacks. */
+static double updateDisplayClock(AppState *app, int *playingOut) {
+    Uint64 now = SDL_GetPerformanceCounter();
+    double dt = (double)(now - app->prevCounter) / (double)app->perfFreq;
+    app->prevCounter = now;
+    if (dt > 0.0) {
+        app->fps = app->fps * 0.95 + 0.05 / dt;
+    }
+
+    double audioPos = audioGetPosition();
+    int playing = audioIsPlaying();
+    if (audioPos != app->lastAudioPos) {
+        app->lastAudioPos = audioPos;
+        app->lastAudioChangeCounter = now;
+    }
+
+    if (playing) {
+        double target = audioPos + (double)(now - app->lastAudioChangeCounter) / (double)app->perfFreq * audioSettings.speed;
+        app->shownPos += dt * audioSettings.speed;
+        if (fabs(target - app->shownPos) > 0.08) {
+            app->shownPos = target;
+        } else {
+            app->shownPos += (target - app->shownPos) * 0.05;
+        }
+    } else {
+        app->shownPos = audioPos;
+    }
+
+    double viewTime = playing ? (app->shownPos - 1024.0 / RATE * audioSettings.speed) : app->shownPos;
+    const char *viewEnv = SDL_getenv("APLUS_VIEW");
+    if (viewEnv) {
+        const char *stepEnv = SDL_getenv("APLUS_STEP");
+        double step = stepEnv ? atof(stepEnv) : 0.0;
+        long frameIdx = app->song ? app->testFrame++ : 0;
+        viewTime = atof(viewEnv) + frameIdx * step;
+    }
+
+    const char *quitEnv = SDL_getenv("APLUS_QUIT");
+    if (app->song && quitEnv && ++app->testQuitFrames == atoi(quitEnv)) {
+        app->running = 0;
+    }
+
+    *playingOut = playing;
+    return viewTime;
+}
+
+static void drawPianoKeyboard(int rollBot, int keyboardHeight, const uint32_t *activeKeys) {
+    drawRect(0, rollBot - 2, canvas.width, 2, 0xC8324B);
+    for (int k = 0; k < 128; k++) {
+        int x = k * canvas.width / 128;
+        int w = (k + 1) * canvas.width / 128 - x;
+        uint32_t color;
+        if (activeKeys[k]) {
+            color = activeKeys[k] & 0xFFFFFFu;
+        } else if (audioSettings.liveKeys[k]) {
+            color = 0x4DA3FF;
+        } else if (isBlackKey(k)) {
+            color = 0x20232B;
+        } else {
+            color = 0xE8EAF0;
+        }
+        drawRect(x, rollBot, w, keyboardHeight, color);
+        drawRect(x, rollBot, 1, keyboardHeight, 0x555A66);
+        if (isBlackKey(k)) {
+            drawRect(x, rollBot + keyboardHeight * 2 / 3, w, keyboardHeight / 3, 0xC8CAD2);
+        }
+    }
+}
+
+static void drawNoteSizeSlider(int uiScale, int barH, double spanSec) {
+    int x0 = canvas.width - SIZE_SLIDER_WIDTH * uiScale;
+    int trackX = canvas.width - (SIZE_SLIDER_WIDTH - 62) * uiScale;
+    int trackW = (SIZE_SLIDER_WIDTH - 74) * uiScale;
+    double norm = log(spanSec / 16.0) / log(0.1 / 16.0);
+
+    drawRect(x0, 0, SIZE_SLIDER_WIDTH * uiScale, barH, 0x171A23);
+    drawText(x0 + 8 * uiScale, 7 * uiScale, "Notes:", 0xFFFFFF, uiScale);
+    drawRect(trackX, 14 * uiScale, trackW, 3 * uiScale, 0x4A5268);
+    drawRect(trackX + (int)(norm * trackW) - 4 * uiScale, 6 * uiScale, 8 * uiScale, 19 * uiScale, 0x4DA3FF);
+}
+
+static void drawVoicesPerKeyBox(const VoicesInputBox *box, int uiScale, int barH) {
+    int x = canvas.width - 272 * uiScale;
+    int y = barH + 4 * uiScale;
+    drawRect(x, y, 130 * uiScale, 22 * uiScale, box->editing ? 0x4DA3FF : 0x2D3446);
+    drawRect(x + uiScale, y + uiScale, 128 * uiScale, 20 * uiScale, 0x0B0D12);
+    drawText(x + 6 * uiScale, y + 3 * uiScale, "Voices/key", 0xC9D1E0, uiScale);
+
+    char valText[16];
+    if (box->editing) {
+        snprintf(valText, sizeof valText, "%s_", box->buffer);
+    } else {
+        snprintf(valText, sizeof valText, "%d", audioSettings.maxLayers);
+    }
+    drawText(x + 88 * uiScale, y + 3 * uiScale, valText, box->editing ? 0xFFFFFF : 0xFFC94D, uiScale);
+}
+
+static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playing) {
+    drawRect(0, 0, canvas.width, barH, 0x171A23);
+    drawRect(4 * uiScale, 4 * uiScale, 62 * uiScale, 22 * uiScale, 0x2D3446);
+    drawText(19 * uiScale, 7 * uiScale, "Open", 0xFFFFFF, uiScale);
+
+    char line[512];
+    if (app->song) {
+        double frac = app->shownPos / app->song->lengthSec;
+        if (frac < 0.0) frac = 0.0;
+        if (frac > 1.0) frac = 1.0;
+        int barW = canvas.width - (70 + SIZE_SLIDER_WIDTH) * uiScale;
+        drawRect(70 * uiScale, 0, (int)(frac * barW), barH, 0x2B3A5C);
+
+        int bucket = (int)(app->shownPos * 100.0);
+        if (bucket < 0) bucket = 0;
+        if (bucket >= app->song->numCumBuckets) bucket = app->song->numCumBuckets - 1;
+        uint64_t passed = app->song->cumNotes[bucket];
+        uint64_t nps = passed - app->song->cumNotes[bucket > 100 ? bucket - 100 : 0];
+
+        char passedStr[32], totalStr[32], npsStr[32];
+        formatWithCommas(passed, passedStr);
+        formatWithCommas(app->song->totalNotes, totalStr);
+        formatWithCommas(nps, npsStr);
+
+        int curSec = app->shownPos < 0.0 ? 0 : (int)app->shownPos;
+        int lenSec = (int)app->song->lengthSec;
+        snprintf(line, sizeof line, "%s %d:%02d / %d:%02d   Notes %s / %s   NPS %s",
+                 playing ? ">" : "||",
+                 curSec / 60, curSec % 60,
+                 lenSec / 60, lenSec % 60,
+                 passedStr, totalStr, npsStr);
+        drawText(78 * uiScale, 7 * uiScale, line, 0xFFFFFF, uiScale);
+
+        snprintf(line, sizeof line, "%s   tracks %d   speed %.1fx   %.0f fps   snd %d v %d%%   F1 help",
+                 currentSongName, app->song->numTracks, audioSettings.speed, app->fps,
+                 atomic_load(&audioEngine.statActiveVoices),
+                 atomic_load(&audioEngine.statCpuLoadPct));
+        drawRect(4 * uiScale, barH + 4 * uiScale, (int)strlen(line) * 8 * uiScale + 8 * uiScale, 20 * uiScale, 0x0B0D12);
+        drawText(8 * uiScale, barH + 6 * uiScale, line, 0xC9D1E0, uiScale);
+
+        uint64_t silentCount = 0;
+        for (int v = 0; v <= audioSettings.minVelocity; v++) {
+            silentCount += app->song->velocityHist[v];
+        }
+        formatWithCommas(silentCount, passedStr);
+        snprintf(line, sizeof line, "Silent notes: %s (velocity %d or lower)  ;' limit   I dim   drums %s (P)",
+                 passedStr, audioSettings.minVelocity, audioSettings.drumsEnabled ? "on" : "off");
+        drawRect(4 * uiScale, barH + 26 * uiScale, (int)strlen(line) * 8 * uiScale + 8 * uiScale, 20 * uiScale, 0x0B0D12);
+        drawText(8 * uiScale, barH + 28 * uiScale, line, 0xC9D1E0, uiScale);
+    } else {
+        drawText(78 * uiScale, 7 * uiScale,
+                 "Drop a .mid file on this window, or either press the letter o capital, try it for yourself :D",
+                 0xFFFFFF, uiScale);
+    }
+
+    drawNoteSizeSlider(uiScale, barH, app->spanSec);
+    drawVoicesPerKeyBox(&app->voicesBox, uiScale, barH);
+    drawRect(canvas.width - 130 * uiScale, barH + 4 * uiScale, 124 * uiScale, 22 * uiScale, 0x2D3446);
+    drawText(canvas.width - 120 * uiScale, barH + 7 * uiScale, "Add your SF!", 0xFFFFFF, uiScale);
+
+    int state = SDL_AtomicGet(&loadState);
+    if (!app->song && state != 1) {
+        drawText(canvas.width / 2 - 14 * 12 * uiScale, canvas.height / 4 - 90 * uiScale,
+                 "A+ MIDI Player", 0xFFFFFF, 3 * uiScale);
+        const char *msg = "Runs about 1 billion notes! (this depends on ram), try a black mid file!";
+        drawText(canvas.width / 2 - (int)strlen(msg) * 8 * uiScale, canvas.height / 4 - 36 * uiScale,
+                 msg, 0xFFC94D, 2 * uiScale);
+    }
+
+    if (state == 1) {
+        snprintf(line, sizeof line, "Loading... %d%%", SDL_AtomicGet(&loadPercent));
+        drawText(canvas.width / 2 - 60 * uiScale * 2, canvas.height / 2 - 16, line, 0xFFFFFF, 2 * uiScale);
+    } else if (loadError[0] != '\0') {
+        drawText(canvas.width / 2 - (int)strlen(loadError) * 8 * uiScale, canvas.height / 2,
+                 loadError, 0xFF6B6B, 2 * uiScale);
+    }
+
+    if (app->showHelp || (!app->song && state != 1)) {
+        static const char *HELP_LINES[9] = {
+            "Space  play / pause      R  restart",
+            "Left/Right  skip 5s      Up/Down  note size",
+            "- =  speed               [ ]  volume",
+            "T  colour by track/channel",
+            "F or F11  fullscreen     Esc  quit",
+            "Play piano: Z S X D C V G B H N J M ,",
+            "PageUp/PageDown  octave   or click keys",
+            "; '  silent-note limit     P  drums",
+            "I  dim silent notes     L  voices per key (pool = 128 x)"
+        };
+        for (int i = 0; i < 9; i++) {
+            drawText(canvas.width / 2 - 160 * uiScale, canvas.height / 4 + i * 22 * uiScale,
+                     HELP_LINES[i], 0xC9D1E0, uiScale);
+        }
+    }
+}
+
+static void saveScreenshotIfRequested(AppState *app) {
+    const char *shotPath = SDL_getenv("BMP_SHOT");
+    if (!shotPath || !app->song) {
+        return;
+    }
+    const char *viewEnv = SDL_getenv("APLUS_VIEW");
+    const char *shotFrameEnv = SDL_getenv("APLUS_SHOT");
+    int ready = viewEnv
+        ? (app->testFrame >= (shotFrameEnv ? atol(shotFrameEnv) : 1))
+        : (app->shownPos > 3.0);
+    if (!ready) {
+        return;
+    }
+
+    SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat(0, canvas.width, canvas.height, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surface) {
+        return;
+    }
+    SDL_RenderReadPixels(app->renderer, NULL, SDL_PIXELFORMAT_ARGB8888, surface->pixels, surface->pitch);
+
+    SDL_SaveBMP(surface, shotPath);
+    SDL_FreeSurface(surface);
+    printf("notes=%llu len=%.1f fps=%.0f\n",
+           (unsigned long long)app->song->totalNotes,
+           app->song->lengthSec,
+           app->fps);
+    app->running = 0;
+}
+
+#endif /* APLUS_UI_H */

@@ -1,0 +1,450 @@
+/* audio_config.h - Audio engine tuning constants, data structures, and global state. */
+#ifndef APLUS_AUDIO_CONFIG_H
+#define APLUS_AUDIO_CONFIG_H
+
+#include <stdatomic.h>
+#include <stdint.h>
+#include <SDL.h>
+#include "../midi/song.h"
+#include "../midi/events.h"
+
+#define RATE 48000
+
+#ifndef GRAIN
+#define GRAIN 128 /* samples: song-position stamp spacing and idle block size */
+#endif
+
+#ifndef BLOCK
+#define BLOCK 512 /* longest render block while playing; multiple of GRAIN dividing RINGF */
+#endif
+
+#define MAXL 1024         /* Voices/key limit (UI allows 1..1024) */
+#define MAXR 6            /* SoundFont regions sounding at once per key+velocity */
+#define IDLE_TARGET 1536u /* ring fill while idle; must exceed device callback size (1024) */
+#define RINGF 16384u      /* output ring frames (power of two, multiple of BLOCK) */
+#define NSTAMP (RINGF / GRAIN)
+
+_Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0,
+               "BLOCK must be a multiple of GRAIN and divide RINGF");
+
+/* Lookahead peak limiter settings */
+#define LA 64 /* limiter lookahead, samples (~1.3 ms @ 48 kHz) */
+#ifndef LIM_THRESH
+#define LIM_THRESH 0.9f /* linear ceiling (-0.92 dBFS) */
+#endif
+#ifndef LIM_ADAPT
+#define LIM_ADAPT 1 /* 1: program-dependent release, 0: fixed LIM_REL_MS */
+#endif
+#ifndef LIM_REL_FAST_MS
+#define LIM_REL_FAST_MS 25.f
+#endif
+#ifndef LIM_REL_SLOW_MS
+#define LIM_REL_SLOW_MS 400.f
+#endif
+#ifndef LIM_DEPTH_MS
+#define LIM_DEPTH_MS 300.f
+#endif
+#ifndef LIM_DEPTH_FULL
+#define LIM_DEPTH_FULL 0.15f /* average linear gain reduction for full slow release */
+#endif
+#ifndef LIM_REL_MS
+#define LIM_REL_MS 83.3f
+#endif
+
+/* Velocity curve: 1 = squared (vel/127)^2, 0 = linear vel/127 */
+#ifndef VEL_CURVE_POW2
+#define VEL_CURVE_POW2 1
+#endif
+
+/* Voice coalescing, stealing, and crossfade settings */
+#define GMAX 16.f /* max gain a merged stack may add (+24 dB) */
+#define GMAX2 (GMAX * GMAX)
+
+#ifndef EXACT
+#define EXACT 1 /* 1: start each voice at its exact sub-sample time until full/dense */
+#endif
+#ifndef XV
+#define XV 0 /* extra fading voices per key beyond Voices/key * R */
+#endif
+#ifndef STEAL
+#define STEAL 1 /* 1: min-heap by remaining perceptual energy, 0: fading then oldest */
+#endif
+
+#define APLUS_RELEASE_DB_THRESH -60.0
+#define FADE_MIN 48
+#define FADE_MAX 480
+#define TAIL_MAX 192       /* max in-place replacement crossfade tail (4 ms @ 48 kHz) */
+#define TAIL_MIN_RENDER 12 /* below this gap, skip separate old-tail render */
+#define MERGE_MS 12
+#define KMIN 4             /* notes closer than 4 samples (>12 kHz) are summed */
+#define KMAX (BLOCK / KMIN)
+#define XMAX (BLOCK / KMIN)
+#define RMAX (2 * BLOCK / KMIN)
+#define RMIN 4             /* retriggers closer than RMIN fuse in power */
+#define BUCKET_SAMP 96     /* absolute-clock coalescing bucket width (~2 ms @ 48 kHz) */
+#define BUCKET_SCAN_CAP 512
+#define MAX_KEY_TRIGS (2 * BLOCK / KMIN)
+#define SPREAD_LEN 256     /* per-key Haas decorrelator ring length (power of two) */
+#define EV_SCAN_CAP 16384  /* CC-spam cap per block */
+#define REMAIN_CHUNK_SAMPLES 1024
+
+/* Parallel worker pool */
+#define MAXWORK 16
+#define PAR_MIN 96 /* parallelize above this many sounding voices */
+#define VCHUNK 24
+#define MAXWORKITEMS 4096
+
+static inline float velocityCurve(int velocity) {
+    float norm = (float)velocity / 127.f;
+    return VEL_CURVE_POW2 ? (norm * norm) : norm;
+}
+
+typedef struct {
+    int key;
+    int begin;
+    int end;
+    int singleOwner; /* 1 when this worker owns the entire key (enables lock-free per-key DSP) */
+} RenderWorkItem;
+
+typedef struct {
+    const struct tsf_region *region;
+    float pan;
+    float panLeft;
+    float panRight;
+    float baseGainDB;
+    float baseFilterCutoff;
+    float baseFilterQInv;
+    double pitchOutputFactor;
+    struct tsf_voice_lowpass lowpass;
+    unsigned int loopStart;
+    unsigned int loopEnd;
+    int presetIndex;
+    int regionIndex;
+    uint8_t isLooped;
+} RegionInfo;
+
+typedef struct {
+    const RegionInfo **regions;
+    int count;
+} KeyRegionList;
+
+typedef struct {
+    KeyRegionList keyRegions[128];
+    RegionInfo *regionInfos;
+    const RegionInfo **keyRegionBuf;
+    float **remainEnergy; /* normalized cumulative remaining energy per chunk, NULL for loops */
+    int numRegions;
+    int maxRegionsPerKeyVel;
+} PresetCache;
+
+typedef struct {
+    uint16_t bank;
+    uint16_t volume;
+    uint16_t expression;
+    uint16_t pan;
+    uint16_t pitchWheel;
+    uint16_t rpn;
+    uint16_t dataEntry;
+    uint8_t bankSet;
+    uint8_t program;
+    uint8_t modWheel;
+    uint8_t cutoff;
+    uint8_t resonance;
+    uint8_t sustain;
+    uint8_t sostenuto;
+    int presetIndex;
+    float gain;
+    float gainDB;
+    float panOffset;
+    float pitchRange;
+    float tuningSemis;
+    float pitchSemis;
+    int dirtyGain;
+    int dirtyPan;
+    int dirtyPitch;
+    int dirtyFilter;
+    int dirtySustain;
+    int dirtySostenuto;
+    int allNotesOff;
+    int allSoundOff;
+    int sostenutoLatch;
+} ChannelState;
+
+typedef struct {
+    int voiceIndices[MAXR];
+    int numVoices;
+    unsigned tag;
+    float endSec;
+    float startAmp;
+    float cachedLevel;
+    int isReleasing;
+    int levelBlock;
+    long long startClock;
+    int mergeWindow;
+    int kickBlock;
+    int kickFirst;
+    int kickCount;
+    uint8_t channel;
+    uint8_t sustainHeld;
+    uint8_t sostenutoHeld;
+} VoiceSlot;
+
+typedef struct {
+    int offset;
+    float amp;
+} NoteKick;
+
+/* Exact in-block voice replacement.
+ * preReleaseOffset: block offset where the replaced note ends (release first), or -1. */
+typedef struct {
+    int offset;
+    int velocity;
+    int fadeSamples;
+    int nextIndex;
+    int channel;
+    float gain;
+    double advanceSamples;
+    const RegionInfo *info;
+    int preReleaseOffset;
+} PendingRetrig;
+
+typedef struct {
+    VoiceSlot slots[MAXL];
+    int head;
+    int count;
+    uint16_t heap[MAXL];
+    uint16_t heapPos[MAXL];
+    int heapLen;
+    int heapBlock;
+    int lastSlotIndex;
+    long long lastStartClock;
+} KeyVoiceRing;
+
+typedef struct {
+    int startOffset;
+    int stopOffset;
+    int fresh;
+    int kickFirst;
+    int kickCount;
+    float scale;
+    float baseGainDB;
+    float basePan;
+    float baseFilterCutoff;
+    float baseFilterQInv;
+    double basePitchTC;
+    int quickFade;
+    int retrigHead;
+    int retrigTail;
+    uint8_t baseLpActive;
+    long long lastStartClock;
+} VoiceTiming;
+
+enum AudioCommandType {
+    AUDIO_CMD_SEEK,
+    AUDIO_CMD_PLAY,
+    AUDIO_CMD_SONG,
+    AUDIO_CMD_SF,
+    AUDIO_CMD_POOL,
+    AUDIO_CMD_STRIKE
+};
+
+typedef struct {
+    int type;
+    int argA;
+    int argB;
+    double argD;
+    void *ptr;
+    SDL_sem *ack;
+} AudioCommand;
+
+typedef struct {
+    double pos;
+    float speed;
+} PositionStamp;
+
+static float fallbackWaveTable[2048];
+
+/* Settings modified directly by the UI (plain word-sized fields read by the render thread). */
+typedef struct {
+    double speed;
+    float volume;
+    int minVelocity;
+    int drumsEnabled;
+    int maxLayers;
+    int liveKeys[128];
+} AudioSettings;
+
+static AudioSettings audioSettings = {
+    .speed        = 1.0,
+    .volume       = 0.7f,
+    .minVelocity  = 5,
+    .drumsEnabled = 1,
+    .maxLayers    = 4
+};
+
+static struct {
+    tsf *soundFont;
+    Song *song;
+    double pos;
+    int playing;
+    int layers;
+    int regionsPerSlot;
+    int voicesPerKey;
+    int voicesPerKeyOverride;
+
+    unsigned keyTag[128];
+    PresetCache *presets;
+    int numPresets;
+    int hasDrumKit;
+
+    ChannelState channels[16];
+    int dirtyChannelMask;
+
+    EventReader eventReader;
+    MidiEvent nextMidiEvent;
+    int hasNextMidiEvent;
+
+    /* Note tracking and voice pools */
+    int fallbackKeyChannel[128];
+    uint32_t nextNoteIndex[128];
+    float keyHeldUntilSec[128];
+    int *freeVoiceStack[128];
+    int *activeVoiceList[128];
+    int *freeVoiceBuf;
+    int *activeVoiceBuf;
+    int freeVoiceTop[128];
+    int activeVoiceCount[128];
+    KeyVoiceRing keyRings[128];
+    VoiceSlot liveSlots[128];
+    int liveKeyOn[128];
+    VoiceTiming *voiceTiming;
+
+    /* Per-block event queues */
+    NoteKick kicks[128][KMAX];
+    int numKicks[128];
+    PendingRetrig retrigs[128][RMAX];
+    int numRetrigs[128];
+    float keyDrumPending[128];
+    int keyDrumAt[128];
+    int keyMergedCount[128];
+    NoteKick exciterHits[128][XMAX];
+    int numExciterHits[128];
+    float keySpreadTarget[128];
+
+    /* Per-key Haas stereo decorrelator and transient exciter DSP state */
+    float spreadBuf[128][SPREAD_LEN];
+    int spreadIdx[128];
+    float keySpread[128];
+    float keySpreadLP[128];
+    float transEnv[128];
+    float transLP[128];
+
+    /* Effective quality settings (fixed full quality, set in poolSetup) */
+    int effLayers;
+    int effMaxRegions;
+    int effTailMax;
+    int effCoalesceWidth;
+    int effRetrigMin;
+    int effKeyDsp;
+
+    /* Adaptive ring buffer target */
+    int playBlocks;
+    int primed;
+    int playTarget;
+    int calmBlocks;
+    unsigned lastUnderrunSeen;
+
+    /* Block clock */
+    long long sampleClock;
+    unsigned blockSerial;
+    int blockFrames;
+    double blockStartPos;
+    double blockSpeed;
+    double blockEndPos;
+    float blockEventLimit;
+
+    /* Built-in fallback synth */
+    float synthPhase[128];
+    float synthAmp[128];
+    float synthPhaseStep[128];
+    float synthDecaySlow[128];
+    float synthDecayFast;
+    float synthKeyGain[128];
+    float drumAmp;
+    float drumPending;
+    int drumPendingAt;
+    uint32_t rngState;
+
+    /* Lookahead peak limiter */
+    float limDelay[LA][2];
+    float limNeed[LA + 1];
+    double limGainSum;
+    float limGainHist[LA];
+    float limGain;
+    float limDepth;
+    int limDelayIdx;
+    int limNeedIdx;
+    int limGainIdx;
+    int bypassLimiter;
+
+    /* Lock-free single-producer/single-consumer output ring */
+    float ring[RINGF * 2];
+    PositionStamp stamps[NSTAMP];
+    atomic_uint writePos;
+    atomic_uint readPos;
+    atomic_uint flushGen;
+    atomic_uint flushPos;
+    unsigned localReadPos;
+    unsigned cbFlushGen;
+    atomic_int heardPosQ14;
+    atomic_int playingPublished;
+    atomic_uint underruns;
+
+    /* Engine thread and command queue */
+    SDL_Thread *engineThread;
+    SDL_sem *needRenderSem;
+    atomic_int quitFlag;
+    int hasAudioDevice;
+    SDL_mutex *cmdMutex;
+    AudioCommand cmdQueue[256];
+    int cmdCount;
+
+    /* Parallel worker threads and scratch buffers */
+    SDL_Thread *workerThreads[MAXWORK];
+    SDL_sem *workerGo[MAXWORK];
+    SDL_sem *workerDone;
+    int numWorkers;
+    atomic_int nextWorkIdx;
+    atomic_int workMode; /* 0 = render, 1 = ingest */
+    int ingestKeys[128];
+    int numIngestKeys;
+    RenderWorkItem workItems[MAXWORKITEMS];
+    int numWorkItems;
+    int renderFrames;
+    float accL[MAXWORK + 1][BLOCK];
+    float accR[MAXWORK + 1][BLOCK];
+    float monoBuf[MAXWORK + 1][BLOCK];
+    float keyBufL[MAXWORK + 1][BLOCK];
+    float keyBufR[MAXWORK + 1][BLOCK];
+    float tailL[MAXWORK + 1][TAIL_MAX];
+    float tailR[MAXWORK + 1][TAIL_MAX];
+    int tailLen[MAXWORK + 1];
+
+    /* HUD statistics */
+    atomic_int statActiveVoices;
+    atomic_int statCpuLoadPct;
+} audioEngine = {
+    .heardPosQ14   = -16384,
+    .rngState      = 1,
+    .limGain       = 1.0f,
+    .layers        = 4,
+    .regionsPerSlot = 1,
+    .effLayers     = 4,
+    .effMaxRegions = 1,
+    .effTailMax    = TAIL_MAX,
+    .effRetrigMin  = RMIN,
+    .effKeyDsp     = 1,
+    .playTarget    = 2048
+};
+
+#endif /* APLUS_AUDIO_CONFIG_H */
