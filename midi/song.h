@@ -53,6 +53,11 @@ typedef struct {
     int numTracks;
     float lengthSec;
     uint64_t velocityHist[128]; /* note count per MIDI velocity */
+
+    /* Parts: the track + channel pairs that have notes, numbered in file order. Indexed by a note's
+     * (track & 15) << 4 | channel; 0 = no notes, otherwise part number + 1. */
+    uint16_t partNumbers[256];
+    int numParts;
     uint64_t *cumNotes;         /* notes started before each 10 ms bucket */
     int numCumBuckets;
 

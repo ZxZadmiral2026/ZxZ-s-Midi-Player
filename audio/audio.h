@@ -15,6 +15,9 @@
 #ifndef APLUS_AUDIO_H
 #define APLUS_AUDIO_H
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include "audio_config.h"
 #include "audio_midi.h"
 #include "audio_pool.h"
@@ -389,9 +392,19 @@ static void audioInitCore(int numWorkers) {
     audioEngine.limGainSum = LA;
 }
 
+/* Cores this process may run on, like nproc. */
+static int usableCpuCount(void) {
+#if defined(__linux__) && defined(CPU_COUNT)
+    cpu_set_t cpus;
+    if (sched_getaffinity(0, sizeof cpus, &cpus) == 0) {
+        return CPU_COUNT(&cpus);
+    }
+#endif
+    return SDL_GetCPUCount();
+}
+
 static void audioStart(int hasDevice) {
-    int cpuCount = SDL_GetCPUCount();
-    int workers = cpuCount / 2;
+    int workers = usableCpuCount() - 1; /* the audio thread renders as well */
     const char *env = SDL_getenv("APLUS_AUDIO_THREADS");
     if (env) {
         workers = atoi(env) - 1;

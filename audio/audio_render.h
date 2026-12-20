@@ -321,18 +321,18 @@ _Static_assert(BLOCK <= TSF_LANES_MAXN, "TSF_LANES_MAXN must cover the longest b
 static struct tsf_lanes voiceLanes[MAXWORK + 1];
 #endif
 
-static void renderWorkerKeys(int workerId, float *outL, float *outR) {
+/* Renders work items from an already claimed one on, mixing into out; returns the number of items done. */
+static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR) {
     float *mono = audioEngine.monoBuf[workerId];
     int frames = audioEngine.renderFrames;
 #if defined(TSF_HAVE_LANES)
     struct tsf_lanes *lanes = &voiceLanes[workerId];
 #endif
 
-    for (;;) {
-        int workIdx = atomic_fetch_add(&audioEngine.nextWorkIdx, 1);
-        if (workIdx >= audioEngine.numWorkItems) {
-            break;
-        }
+    int numDone = 0;
+    uint64_t ticket;
+    for (; workIdx >= 0; workIdx = claimWork(&ticket)) {
+        numDone++;
         const RenderWorkItem *item = &audioEngine.workItems[workIdx];
         int key = item->key;
         struct tsf_voice *base = audioEngine.soundFont->voices + (size_t)key * audioEngine.voicesPerKey;
@@ -431,6 +431,7 @@ static void renderWorkerKeys(int workerId, float *outL, float *outR) {
 #if defined(TSF_HAVE_LANES)
     tsf_lanes_flush(lanes, outL, outR);
 #endif
+    return numDone;
 }
 
 static int audioWorkerThread(void *arg) {
@@ -441,14 +442,23 @@ static int audioWorkerThread(void *arg) {
         if (atomic_load(&audioEngine.quitFlag)) {
             break;
         }
-        if (atomic_load(&audioEngine.workMode) == 1) {
-            runParallelIngest();
+        uint64_t ticket;
+        int workIdx = claimWork(&ticket);
+        if (workIdx < 0) {
+            continue; /* the others were faster; nobody is waiting for this worker */
+        }
+        int numDone;
+        if (ticket & WORK_INGEST) {
+            numDone = runParallelIngest(workIdx);
         } else {
             memset(audioEngine.accL[workerId], 0, (size_t)audioEngine.renderFrames * sizeof(float));
             memset(audioEngine.accR[workerId], 0, (size_t)audioEngine.renderFrames * sizeof(float));
-            renderWorkerKeys(workerId, audioEngine.accL[workerId], audioEngine.accR[workerId]);
+            numDone = renderWorkerKeys(workerId, workIdx, audioEngine.accL[workerId], audioEngine.accR[workerId]);
+            audioEngine.workerMixed[workerId] = 1;
         }
-        SDL_SemPost(audioEngine.workerDone);
+        if (reportWork(ticket, numDone)) {
+            SDL_SemPost(audioEngine.workerDone);
+        }
     }
     return 0;
 }
@@ -493,7 +503,7 @@ static void renderAllVoices(float *outStereo, int frames) {
         }
     }
 
-    int splitKeys = (audioEngine.numWorkers > 0 && activeKeys < (audioEngine.numWorkers + 1) * 2);
+    int splitKeys = (audioEngine.numWorkers > 0 && activeKeys < SPLIT_KEYS_BELOW);
     for (int key = 0; key < 128; key++) {
         int count = audioEngine.activeVoiceCount[key];
         if (count == 0) {
@@ -532,26 +542,23 @@ static void renderAllVoices(float *outStereo, int frames) {
     drainSpilledCrossfadeTails(frames);
 
     if (audioEngine.numWorkItems > 0) {
-        atomic_store(&audioEngine.workMode, 0);
-        atomic_store(&audioEngine.nextWorkIdx, 0);
-        if (audioEngine.numWorkers > 0 && totalVoices >= PAR_MIN) {
-            for (int w = 0; w < audioEngine.numWorkers; w++) {
-                SDL_SemPost(audioEngine.workerGo[w]);
+        publishWork(0, audioEngine.numWorkItems, totalVoices >= PAR_MIN ? totalVoices / VOICES_PER_HELPER : 0);
+        uint64_t ticket;
+        int numDone = renderWorkerKeys(0, claimWork(&ticket), audioEngine.accL[0], audioEngine.accR[0]);
+        if (!reportWork(ticket, numDone)) {
+            SDL_SemWait(audioEngine.workerDone);
+        }
+        for (int t = 1; t <= audioEngine.numWorkers; t++) {
+            if (!audioEngine.workerMixed[t]) {
+                continue;
             }
-            renderWorkerKeys(0, audioEngine.accL[0], audioEngine.accR[0]);
-            for (int w = 0; w < audioEngine.numWorkers; w++) {
-                SDL_SemWait(audioEngine.workerDone);
+            audioEngine.workerMixed[t] = 0;
+            const float *al = audioEngine.accL[t];
+            const float *ar = audioEngine.accR[t];
+            for (int i = 0; i < frames; i++) {
+                audioEngine.accL[0][i] += al[i];
+                audioEngine.accR[0][i] += ar[i];
             }
-            for (int t = 1; t <= audioEngine.numWorkers; t++) {
-                const float *al = audioEngine.accL[t];
-                const float *ar = audioEngine.accR[t];
-                for (int i = 0; i < frames; i++) {
-                    audioEngine.accL[0][i] += al[i];
-                    audioEngine.accR[0][i] += ar[i];
-                }
-            }
-        } else {
-            renderWorkerKeys(0, audioEngine.accL[0], audioEngine.accR[0]);
         }
     }
 

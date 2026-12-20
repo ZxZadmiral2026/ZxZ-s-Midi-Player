@@ -23,6 +23,17 @@ typedef struct {
     int replaceOnNextDigit;
 } VoicesInputBox;
 
+/* Settings whose new value is shown briefly after a change. */
+typedef enum {
+    NOTICE_NONE,
+    NOTICE_SILENT_NOTES,
+    NOTICE_DIM,
+    NOTICE_DRUMS,
+    NOTICE_COLOR
+} Notice;
+
+#define NOTICE_MS 1000
+
 typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
@@ -31,7 +42,7 @@ typedef struct {
 
     Song *song;
     double spanSec;
-    int colorByTrack;
+    int colorMode;
     int running;
     int showHelp;
     int mouseKey;
@@ -52,7 +63,15 @@ typedef struct {
     int testQuitFrames;
 
     VoicesInputBox voicesBox;
+
+    Notice notice;
+    Uint32 noticeStart;
 } AppState;
+
+static void showNotice(AppState *app, Notice notice) {
+    app->notice = notice;
+    app->noticeStart = SDL_GetTicks();
+}
 
 static int openNativeFileDialog(int isSoundFont, char *outPath, int outSize) {
 #ifdef _WIN32
@@ -125,7 +144,7 @@ static void startSongLoad(AppState *app, const char *path) {
     songGeneration++;
     freeSong(oldSong);
 
-    SDL_AtomicSet(&loadPercent, 0);
+    loadProgressReset();
     SDL_AtomicSet(&loadState, 1);
     SDL_Thread *thread = SDL_CreateThread(midiLoaderThread, "load", NULL);
     if (thread) {
@@ -300,12 +319,14 @@ static void handleKeyEvent(AppState *app, const SDL_KeyboardEvent *ev) {
         if (audioSettings.minVelocity > 0) {
             audioSettings.minVelocity--;
             audioReseek();
+            showNotice(app, NOTICE_SILENT_NOTES);
         }
         break;
     case SDLK_QUOTE:
         if (audioSettings.minVelocity < 126) {
             audioSettings.minVelocity++;
             audioReseek();
+            showNotice(app, NOTICE_SILENT_NOTES);
         }
         break;
     case SDLK_l:
@@ -314,12 +335,15 @@ static void handleKeyEvent(AppState *app, const SDL_KeyboardEvent *ev) {
     case SDLK_p:
         audioSettings.drumsEnabled = !audioSettings.drumsEnabled;
         audioReseek();
+        showNotice(app, NOTICE_DRUMS);
         break;
     case SDLK_i:
         dimSilentNotes = !dimSilentNotes;
+        showNotice(app, NOTICE_DIM);
         break;
     case SDLK_t:
-        app->colorByTrack = !app->colorByTrack;
+        app->colorMode = (app->colorMode + 1) % NUM_COLOR_MODES;
+        showNotice(app, NOTICE_COLOR);
         break;
     case SDLK_F1:
         app->showHelp = !app->showHelp;
@@ -573,18 +597,108 @@ static void drawVoicesPerKeyBox(const VoicesInputBox *box, int uiScale, int barH
     drawText(x + 88 * uiScale, y + 3 * uiScale, valText, box->editing ? 0xFFFFFF : 0xFFC94D, uiScale);
 }
 
+/* Fills the part of the top bar between two fractions of its length. */
+static void drawProgressSpan(int uiScale, int barH, double from, double to, uint32_t color) {
+    int barX = 70 * uiScale;
+    int barW = canvas.width - (70 + SIZE_SLIDER_WIDTH) * uiScale;
+    int x0 = (int)(from * barW);
+    int x1 = (int)(to * barW);
+    drawRect(barX + x0, 0, x1 - x0, barH, color);
+}
+
+/* The file from left to right in the colours of its tracks and channels (as COLOR_BY_PART): dark once read, bright once its notes are merged. */
+static void drawLoadProgress(int uiScale, int barH) {
+    int merged = SDL_AtomicGet(&loadSlicesMerged);
+    int numRead = SDL_AtomicGet(&loadSlicesRead);
+    for (int from = 0, to; from < numRead; from = to) {
+        int part = loadSlicePart[from];
+        int limit = from < merged ? merged : numRead;
+        for (to = from + 1; to < limit && loadSlicePart[to] == part; to++) {
+        }
+        uint32_t color = partColor(part);
+        drawProgressSpan(uiScale, barH, (double)from / LOAD_SLICES, (double)to / LOAD_SLICES,
+                         from < merged ? color : (color >> 1) & 0x7F7F7Fu);
+    }
+}
+
+/* One row of the stats below the top bar. */
+static void drawStatLine(int uiScale, int barH, int row, const char *text, uint32_t color) {
+    int numChars = 0;
+    for (const char *p = text; *p; p++) {
+        numChars += ((unsigned char)*p & 0xC0) != 0x80; /* UTF-8 continuation bytes take no space */
+    }
+    int y = barH + (4 + row * 20) * uiScale;
+    drawRect(4 * uiScale, y, (numChars + 1) * 8 * uiScale, 20 * uiScale, 0x0B0D12);
+    drawText(8 * uiScale, y + 2 * uiScale, text, color, uiScale);
+}
+
+static void drawStats(const AppState *app, int uiScale, int barH) {
+    char line[512];
+    char tracks[32];
+    snprintf(tracks, sizeof tracks, " | %d track%s", app->song->numTracks, app->song->numTracks == 1 ? "" : "s");
+
+    /* long names are cut so the track count stays left of the buttons */
+    int maxName = (canvas.width - 290 * uiScale) / (8 * uiScale) - (int)strlen(tracks);
+    maxName = maxName > 48 ? 48 : maxName < 8 ? 8 : maxName;
+    if ((int)strlen(currentSongName) > maxName) {
+        int keep = maxName - 3;
+        while (keep > 0 && ((unsigned char)currentSongName[keep] & 0xC0) == 0x80) {
+            keep--; /* not inside a UTF-8 character */
+        }
+        snprintf(line, sizeof line, "%.*s...%s", keep, currentSongName, tracks);
+    } else {
+        snprintf(line, sizeof line, "%s%s", currentSongName, tracks);
+    }
+    drawStatLine(uiScale, barH, 0, line, 0xC9D1E0);
+
+    snprintf(line, sizeof line, "speed %.1fx | %.0f fps", audioSettings.speed, app->fps);
+    drawStatLine(uiScale, barH, 1, line, 0xC9D1E0);
+
+    snprintf(line, sizeof line, "snd %d | load %d%%",
+             atomic_load(&audioEngine.statActiveVoices), atomic_load(&audioEngine.statCpuLoadPct));
+    drawStatLine(uiScale, barH, 2, line, 0xC9D1E0);
+
+    if (app->notice == NOTICE_NONE || SDL_GetTicks() - app->noticeStart >= NOTICE_MS) {
+        return;
+    }
+    switch (app->notice) {
+    case NOTICE_SILENT_NOTES: {
+        uint64_t silentCount = 0;
+        for (int v = 0; v <= audioSettings.minVelocity; v++) {
+            silentCount += app->song->velocityHist[v];
+        }
+        char countStr[32];
+        formatWithCommas(silentCount, countStr);
+        snprintf(line, sizeof line, "silent notes %s | velocity %d or lower", countStr, audioSettings.minVelocity);
+        break;
+    }
+    case NOTICE_DIM:
+        snprintf(line, sizeof line, "dim silent notes %s", dimSilentNotes ? "on" : "off");
+        break;
+    case NOTICE_DRUMS:
+        snprintf(line, sizeof line, "drums %s", audioSettings.drumsEnabled ? "on" : "off");
+        break;
+    default:
+        snprintf(line, sizeof line, "colour by %s", COLOR_MODE_NAMES[app->colorMode]);
+        break;
+    }
+    drawStatLine(uiScale, barH, 3, line, 0xFFC94D);
+}
+
 static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playing) {
     drawRect(0, 0, canvas.width, barH, 0x171A23);
     drawRect(4 * uiScale, 4 * uiScale, 62 * uiScale, 22 * uiScale, 0x2D3446);
     drawText(19 * uiScale, 7 * uiScale, "Open", 0xFFFFFF, uiScale);
 
+    int state = SDL_AtomicGet(&loadState);
     char line[512];
-    if (app->song) {
+    if (state == 1) {
+        drawLoadProgress(uiScale, barH);
+    } else if (app->song) {
         double frac = app->shownPos / app->song->lengthSec;
         if (frac < 0.0) frac = 0.0;
         if (frac > 1.0) frac = 1.0;
-        int barW = canvas.width - (70 + SIZE_SLIDER_WIDTH) * uiScale;
-        drawRect(70 * uiScale, 0, (int)(frac * barW), barH, 0x2B3A5C);
+        drawProgressSpan(uiScale, barH, 0.0, frac, 0x2B3A5C);
 
         int bucket = (int)(app->shownPos * 100.0);
         if (bucket < 0) bucket = 0;
@@ -606,22 +720,7 @@ static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playi
                  passedStr, totalStr, npsStr);
         drawText(78 * uiScale, 7 * uiScale, line, 0xFFFFFF, uiScale);
 
-        snprintf(line, sizeof line, "%s   tracks %d   speed %.1fx   %.0f fps   snd %d v %d%%   F1 help",
-                 currentSongName, app->song->numTracks, audioSettings.speed, app->fps,
-                 atomic_load(&audioEngine.statActiveVoices),
-                 atomic_load(&audioEngine.statCpuLoadPct));
-        drawRect(4 * uiScale, barH + 4 * uiScale, (int)strlen(line) * 8 * uiScale + 8 * uiScale, 20 * uiScale, 0x0B0D12);
-        drawText(8 * uiScale, barH + 6 * uiScale, line, 0xC9D1E0, uiScale);
-
-        uint64_t silentCount = 0;
-        for (int v = 0; v <= audioSettings.minVelocity; v++) {
-            silentCount += app->song->velocityHist[v];
-        }
-        formatWithCommas(silentCount, passedStr);
-        snprintf(line, sizeof line, "Silent notes: %s (velocity %d or lower)  ;' limit   I dim   drums %s (P)",
-                 passedStr, audioSettings.minVelocity, audioSettings.drumsEnabled ? "on" : "off");
-        drawRect(4 * uiScale, barH + 26 * uiScale, (int)strlen(line) * 8 * uiScale + 8 * uiScale, 20 * uiScale, 0x0B0D12);
-        drawText(8 * uiScale, barH + 28 * uiScale, line, 0xC9D1E0, uiScale);
+        drawStats(app, uiScale, barH);
     } else {
         drawText(78 * uiScale, 7 * uiScale,
                  "Drop a .mid file on this window, or either press the letter o capital, try it for yourself :D",
@@ -633,7 +732,6 @@ static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playi
     drawRect(canvas.width - 130 * uiScale, barH + 4 * uiScale, 124 * uiScale, 22 * uiScale, 0x2D3446);
     drawText(canvas.width - 120 * uiScale, barH + 7 * uiScale, "Add your SF!", 0xFFFFFF, uiScale);
 
-    int state = SDL_AtomicGet(&loadState);
     if (!app->song && state != 1) {
         drawText(canvas.width / 2 - 14 * 12 * uiScale, canvas.height / 4 - 90 * uiScale,
                  "A+ MIDI Player", 0xFFFFFF, 3 * uiScale);
@@ -643,7 +741,7 @@ static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playi
     }
 
     if (state == 1) {
-        snprintf(line, sizeof line, "Loading... %d%%", SDL_AtomicGet(&loadPercent));
+        snprintf(line, sizeof line, "Loading... %d%%", loadProgressPercent());
         drawText(canvas.width / 2 - 60 * uiScale * 2, canvas.height / 2 - 16, line, 0xFFFFFF, 2 * uiScale);
     } else if (loadError[0] != '\0') {
         drawText(canvas.width / 2 - (int)strlen(loadError) * 8 * uiScale, canvas.height / 2,
@@ -655,8 +753,8 @@ static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playi
             "Space  play / pause      R  restart",
             "Left/Right  skip 5s      Up/Down  note size",
             "- =  speed               [ ]  volume",
-            "T  colour by track/channel",
-            "F or F11  fullscreen     Esc  quit",
+            "T  colour by channel / track / track+channel",
+            "F or F11  fullscreen     F1  help     Esc  quit",
             "Play piano: Z S X D C V G B H N J M ,",
             "PageUp/PageDown  octave   or click keys",
             "; '  silent-note limit     P  drums",

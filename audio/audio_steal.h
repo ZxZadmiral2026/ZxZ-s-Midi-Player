@@ -1026,14 +1026,15 @@ static void advanceKeyNotes(int key) {
     }
 }
 
-static void runParallelIngest(void) {
-    for (;;) {
-        int workIdx = atomic_fetch_add(&audioEngine.nextWorkIdx, 1);
-        if (workIdx >= audioEngine.numIngestKeys) {
-            break;
-        }
+/* Works on the job from an already claimed item on; returns the number of items done. */
+static int runParallelIngest(int workIdx) {
+    int numDone = 0;
+    uint64_t ticket;
+    for (; workIdx >= 0; workIdx = claimWork(&ticket)) {
         advanceKeyNotes(audioEngine.ingestKeys[workIdx]);
+        numDone++;
     }
+    return numDone;
 }
 
 static void advanceSongBlock(int frames) {
@@ -1071,16 +1072,12 @@ static void advanceSongBlock(int frames) {
 
     if (audioEngine.numIngestKeys > 0) {
         if (audioEngine.numWorkers > 0 && needParallel && audioEngine.numIngestKeys >= 4) {
-            atomic_store(&audioEngine.workMode, 1);
-            atomic_store(&audioEngine.nextWorkIdx, 0);
-            for (int w = 0; w < audioEngine.numWorkers; w++) {
-                SDL_SemPost(audioEngine.workerGo[w]);
-            }
-            runParallelIngest();
-            for (int w = 0; w < audioEngine.numWorkers; w++) {
+            publishWork(WORK_INGEST, audioEngine.numIngestKeys, audioEngine.numWorkers);
+            uint64_t ticket;
+            int numDone = runParallelIngest(claimWork(&ticket));
+            if (!reportWork(ticket, numDone)) {
                 SDL_SemWait(audioEngine.workerDone);
             }
-            atomic_store(&audioEngine.workMode, 0);
         } else {
             for (int i = 0; i < audioEngine.numIngestKeys; i++) {
                 advanceKeyNotes(audioEngine.ingestKeys[i]);

@@ -34,6 +34,40 @@ static const uint32_t NOTE_PALETTE[16] = {
     0xFF5C5C, 0x7DFFB8, 0xD98CFF, 0xC9D1E0
 };
 
+enum {
+    COLOR_BY_CHANNEL,
+    COLOR_BY_TRACK,
+    COLOR_BY_PART, /* track + channel: tells the channels inside one track apart as well */
+    NUM_COLOR_MODES
+};
+static const char *const COLOR_MODE_NAMES[NUM_COLOR_MODES] = { "channel", "track", "track+channel" };
+
+/* The first 16 parts get the palette as it is, the next 16 a pale and the 16 after that a deeper version of it. */
+static uint32_t partColor(int part) {
+    uint32_t color = NOTE_PALETTE[part & 15];
+    int shade = (part >> 4) % 3;
+    if (shade == 1) {
+        return ((color >> 1) & 0x7F7F7Fu) + 0x7F7F7Fu;
+    }
+    if (shade == 2) {
+        return ((color >> 1) & 0x7F7F7Fu) + ((color >> 3) & 0x1F1F1Fu);
+    }
+    return color;
+}
+
+/* Colour of every track + channel pair, indexed like Song.partNumbers (the top byte of a note's meta). */
+static uint32_t noteColors[256];
+
+static void updateNoteColors(const Song *song, int colorMode) {
+    for (int i = 0; i < 256; i++) {
+        if (colorMode == COLOR_BY_PART) {
+            noteColors[i] = partColor(song->partNumbers[i] ? song->partNumbers[i] - 1 : 0);
+        } else {
+            noteColors[i] = NOTE_PALETTE[colorMode == COLOR_BY_TRACK ? i >> 4 : i & 15];
+        }
+    }
+}
+
 static inline void drawRect(int x, int y, int w, int h, uint32_t color) {
     if (x < 0) {
         w += x;
@@ -158,7 +192,7 @@ typedef struct {
     int height;
     int top;
     int bot;
-    int byTrack;
+    int colorMode;
     int dimSilent;
     int minVelocity;
     double spanSec;
@@ -192,7 +226,6 @@ typedef struct {
     SDL_atomic_t nextGroup;
     int numThreads;
     int height;
-    int byTrack;
     int *skip[MAX_DRAW_THREADS];
     int skipCap;
     int numStrips;
@@ -211,7 +244,7 @@ static CpuDrawPool cpuDrawPool;
 
 static void drawKeyColumn(NoteCursor *cursor, const KeyTrack *key, int x, int width, int height,
                           int rowLo, int rowHi, double originTime, long long scrollRows,
-                          double pixelsPerSec, int byTrack, int *skip,
+                          double pixelsPerSec, int *skip,
                           uint32_t *layer, int ringOffset) {
     uint32_t loBlock = 0;
     uint32_t hiBlock = (key->len + KEY_BLOCK_SIZE - 1) / KEY_BLOCK_SIZE;
@@ -262,7 +295,7 @@ static void drawKeyColumn(NoteCursor *cursor, const KeyTrack *key, int x, int wi
             continue;
         }
 
-        uint32_t color = NOTE_PALETTE[byTrack ? noteTrack(note) : noteChannel(note)];
+        uint32_t color = noteColors[note->meta >> 24];
         if (noteVelocity(note) <= audioSettings.minVelocity && dimSilentNotes) {
             color = (color >> 2) & 0x3F3F3Fu;
         }
@@ -306,7 +339,7 @@ static void drawKeyColumn(NoteCursor *cursor, const KeyTrack *key, int x, int wi
 }
 
 /* Color of a piano key if a note is active now; very short notes flash for 40 ms. */
-static uint32_t getPressedKeyColor(NoteCursor *cursor, const KeyTrack *key, double timeSec, int byTrack) {
+static uint32_t getPressedKeyColor(NoteCursor *cursor, const KeyTrack *key, double timeSec) {
     uint32_t i = findKeyStartIndex(cursor, key, (float)timeSec + 1e-6f);
     while (i > 0) {
         uint32_t blk = (i - 1) / KEY_BLOCK_SIZE;
@@ -319,7 +352,7 @@ static uint32_t getPressedKeyColor(NoteCursor *cursor, const KeyTrack *key, doub
         }
         const Note *note = noteCursorAt(cursor, key, --i);
         if (noteEndSec(note) > timeSec || note->startSec > timeSec - 0.04) {
-            return 0x1000000u | NOTE_PALETTE[byTrack ? noteTrack(note) : noteChannel(note)];
+            return 0x1000000u | noteColors[note->meta >> 24];
         }
     }
     return 0;
@@ -337,7 +370,6 @@ static void drawLane(int workerId, int key) {
             cpuDrawPool.originTime,
             cpuDrawPool.scrollRows,
             cpuDrawPool.pixelsPerSec,
-            cpuDrawPool.byTrack,
             cpuDrawPool.skip[workerId],
             cpuDrawPool.layer,
             cpuDrawPool.ringOffset
@@ -346,8 +378,7 @@ static void drawLane(int workerId, int key) {
     cpuDrawPool.activeKeys[key] = getPressedKeyColor(
         &drawNoteCursors[key][1],
         &currentRenderSong->keys[key],
-        cpuDrawPool.viewTime,
-        cpuDrawPool.byTrack
+        cpuDrawPool.viewTime
     );
 }
 
@@ -426,7 +457,7 @@ static void runColumnWorkers(int numStrips) {
 }
 
 static void drawNotesCpu(const Song *song, int rollTop, int rollBot, double viewTime,
-                         double spanSec, int byTrack) {
+                         double spanSec, int colorMode) {
     currentRenderSong = song;
     int height = rollBot - rollTop;
     if (height < 8) {
@@ -460,7 +491,7 @@ static void drawNotesCpu(const Song *song, int rollTop, int rollBot, double view
                cpuScrollCache.top == rollTop &&
                cpuScrollCache.bot == rollBot &&
                cpuScrollCache.spanSec == spanSec &&
-               cpuScrollCache.byTrack == byTrack &&
+               cpuScrollCache.colorMode == colorMode &&
                cpuScrollCache.dimSilent == dimSilentNotes &&
                cpuScrollCache.minVelocity == audioSettings.minVelocity &&
                cpuScrollCache.song == song &&
@@ -478,7 +509,7 @@ static void drawNotesCpu(const Song *song, int rollTop, int rollBot, double view
         mode = 0;
     }
 
-    cpuDrawPool.byTrack = byTrack;
+    updateNoteColors(song, colorMode);
     cpuDrawPool.height = height;
     cpuDrawPool.viewTime = viewTime;
     cpuDrawPool.pixelsPerSec = pixelsPerSec;
@@ -492,7 +523,7 @@ static void drawNotesCpu(const Song *song, int rollTop, int rollBot, double view
         cpuScrollCache.top = rollTop;
         cpuScrollCache.bot = rollBot;
         cpuScrollCache.spanSec = spanSec;
-        cpuScrollCache.byTrack = byTrack;
+        cpuScrollCache.colorMode = colorMode;
         cpuScrollCache.dimSilent = dimSilentNotes;
         cpuScrollCache.minVelocity = audioSettings.minVelocity;
         cpuScrollCache.song = song;

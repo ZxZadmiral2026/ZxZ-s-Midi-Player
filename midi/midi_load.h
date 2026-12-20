@@ -16,12 +16,40 @@
 #include "events.h"
 
 /* Background loader shared state (atomic flags coordinate with the UI thread). */
-static SDL_atomic_t loadPercent;
 static SDL_atomic_t loadState; /* 0 idle, 1 loading, 2 done, 3 failed */
 static Song *pendingLoadedSong;
 static char loadFilePath[4096];
 static char loadError[128];
 static char currentSongName[256];
+
+/* Loading progress, as a map of the file cut into equal slices. Reading fills it with the part (see Song) each slice belongs to, merging
+ * the notes goes over it a second time; both take about equally long. The loader only writes slices at or after loadSlicesRead,
+ * the UI only looks at those before it. */
+#define LOAD_SLICES 2048
+static uint8_t loadSlicePart[LOAD_SLICES];
+static SDL_atomic_t loadSlicesRead;
+static SDL_atomic_t loadSlicesMerged;
+
+static void loadProgressReset(void) {
+    SDL_AtomicSet(&loadSlicesRead, 0);
+    SDL_AtomicSet(&loadSlicesMerged, 0);
+}
+
+static void loadProgressRead(Sint64 filePos, Sint64 fileSize, int part) {
+    int from = SDL_AtomicGet(&loadSlicesRead);
+    int to = (int)((double)filePos / (double)fileSize * LOAD_SLICES);
+    if (to > LOAD_SLICES) {
+        to = LOAD_SLICES;
+    }
+    if (to > from) {
+        memset(loadSlicePart + from, part, (size_t)(to - from));
+        SDL_AtomicSet(&loadSlicesRead, to);
+    }
+}
+
+static int loadProgressPercent(void) {
+    return (SDL_AtomicGet(&loadSlicesRead) + SDL_AtomicGet(&loadSlicesMerged)) * 100 / (2 * LOAD_SLICES);
+}
 
 static int isSupportedCC(int cc) {
     switch (cc) {
@@ -85,12 +113,21 @@ typedef struct {
     const uint8_t *end;
     size_t unread; /* bytes of the track after `end` */
     int failed;
+    int trackIndex;
+    int part;        /* of the latest note */
+    size_t readStep; /* bytes per refill: about one progress slice */
+    Sint64 trackEnd; /* file position */
+    Sint64 fileSize;
 } TrackReader;
 
 static void trackReaderRefill(TrackReader *reader) {
     size_t kept = (size_t)(reader->end - reader->ptr);
+    loadProgressRead(reader->trackEnd - (Sint64)(kept + reader->unread), reader->fileSize, reader->part);
     memmove(reader->buffer, reader->ptr, kept);
     size_t want = TRACK_WINDOW_BYTES - kept;
+    if (want > reader->readStep) {
+        want = reader->readStep;
+    }
     if (want > reader->unread) {
         want = reader->unread;
     }
@@ -359,20 +396,15 @@ static int recordTempoMetaEvent(MidiParseState *state, uint32_t tick, const uint
     return 1;
 }
 
-static int parseMidiTrack(Song *song, MidiParseState *state, TrackReader *reader,
-                          Sint64 trackEnd, Sint64 fileSize, int trackIndex) {
-    const uint32_t trackAttr = (uint32_t)(trackIndex & 15) << 28;
+static int parseMidiTrack(Song *song, MidiParseState *state, TrackReader *reader) {
+    const uint32_t trackAttr = (uint32_t)(reader->trackIndex & 15) << 28;
     uint32_t tick = 0;
-    uint32_t eventCounter = 0;
     uint8_t runningStatus = 0;
 
     for (;;) {
         trackReaderEnsure(reader);
         if (reader->ptr >= reader->end) {
             break;
-        }
-        if (!(++eventCounter & 0xFFFFFu)) {
-            SDL_AtomicSet(&loadPercent, (int)(80.0 * (double)(trackEnd - (Sint64)trackReaderLeft(reader)) / (double)fileSize));
         }
         tick += readMidiVlq(reader);
         if (reader->ptr >= reader->end) {
@@ -448,6 +480,11 @@ static int parseMidiTrack(Song *song, MidiParseState *state, TrackReader *reader
             if (!appendNoteOn(song, &state->keys[d1], &state->openNotes[channel][d1], d1, channel, d2, tick)) {
                 return 0;
             }
+            uint16_t *partNumber = &song->partNumbers[(trackAttr >> 24) | (uint32_t)channel];
+            if (*partNumber == 0) {
+                *partNumber = (uint16_t)++song->numParts;
+            }
+            reader->part = *partNumber - 1;
         } else if (kind == 0x80 || kind == 0x90) {
             if (!closeOldestNote(&state->keys[d1], &state->pool, &state->openNotes[channel][d1], tick, trackAttr)) {
                 return 0;
@@ -675,10 +712,10 @@ static void keyTrackTrim(KeyTrack *key) {
 static int finalizeNotes(Song *song, MidiParseState *state) {
     static uint32_t nextSerial = 0; /* only one loader runs at a time */
     NoteHistogram hist = {0};
+    uint64_t mergedNotes = 0;
     for (int k = 0; k < 128; k++) {
         KeyTrack *key = &song->keys[k];
         KeyLoader *loader = &state->keys[k];
-        SDL_AtomicSet(&loadPercent, 80 + k * 20 / 128);
         if (key->len > 0) {
             if (++nextSerial == 0) {
                 nextSerial = 1;
@@ -693,6 +730,8 @@ static int finalizeNotes(Song *song, MidiParseState *state) {
             keyTrackTrim(key);
         }
         keyLoaderFree(loader, &state->pool); /* its chunks take the next key's output */
+        mergedNotes += key->len;
+        SDL_AtomicSet(&loadSlicesMerged, (int)((double)mergedNotes / (double)song->totalNotes * LOAD_SLICES));
     }
 
     song->numCumBuckets = (int)(song->lengthSec * 100.0f) + 2;
@@ -722,7 +761,11 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
     MidiParseState state = {0};
     state.openNotes = calloc(16, sizeof *state.openNotes);
     state.keys = calloc(128, sizeof *state.keys);
-    TrackReader reader = { .file = file, .buffer = malloc(TRACK_WINDOW_BYTES) };
+    TrackReader reader = { .file = file, .buffer = malloc(TRACK_WINDOW_BYTES), .fileSize = fileSize };
+    reader.readStep = (size_t)(fileSize / LOAD_SLICES);
+    if (reader.readStep < 4096) {
+        reader.readStep = 4096;
+    }
     int ok = 0;
     int trackIndex = 0;
 
@@ -748,13 +791,16 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
         }
         reader.ptr = reader.end = reader.buffer;
         reader.unread = chunkLen;
-        if (!parseMidiTrack(song, &state, &reader, pos, fileSize, trackIndex)) {
+        reader.trackIndex = trackIndex;
+        reader.trackEnd = pos;
+        if (!parseMidiTrack(song, &state, &reader)) {
             goto outOfMemory;
         }
         if (reader.failed) {
             strcpy(loadError, "Could not read file");
             goto cleanup;
         }
+        loadProgressRead(pos, fileSize, reader.part);
         trackIndex++;
     }
 
@@ -763,6 +809,8 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
         strcpy(loadError, "No notes in this file");
         goto cleanup;
     }
+
+    loadProgressRead(fileSize, fileSize, reader.part);
 
     /* parsing is over: nothing but the encoded notes has to stay around for the merge */
     free(reader.buffer);

@@ -89,9 +89,11 @@ _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0,
 #define REMAIN_CHUNK_SAMPLES 1024
 
 /* Parallel worker pool */
-#define MAXWORK 16
+#define MAXWORK 63 /* worker threads besides the audio thread itself */
 #define PAR_MIN 96 /* parallelize above this many sounding voices */
 #define VCHUNK 24
+#define VOICES_PER_HELPER 32 /* no more workers are woken than there is work for */
+#define SPLIT_KEYS_BELOW 16  /* with fewer sounding keys, long ones are shared between threads (without per-key DSP) */
 #define MAXWORKITEMS 4096
 
 static inline float velocityCurve(int velocity) {
@@ -415,8 +417,11 @@ static struct {
     SDL_sem *workerGo[MAXWORK];
     SDL_sem *workerDone;
     int numWorkers;
-    atomic_int nextWorkIdx;
-    atomic_int workMode; /* 0 = render, 1 = ingest */
+    /* The current job: next item in the low half, number of items above it, WORK_INGEST or 0 on top. One value, so a worker
+     * that wakes up late sees either a finished job or the new one, never a mixture. */
+    _Atomic uint64_t workTicket;
+    atomic_int workItemsDone;
+    int workerMixed[MAXWORK + 1]; /* this worker's accL / accR belong to the current block */
     int ingestKeys[128];
     int numIngestKeys;
     RenderWorkItem workItems[MAXWORKITEMS];
@@ -447,6 +452,38 @@ static struct {
     .effKeyDsp     = 1,
     .playTarget    = 2048
 };
+
+/* ---------- sharing work between the audio thread and its workers ---------- */
+#define WORK_INGEST (1ull << 63)
+
+/* Takes the next item of the current job; -1 if there is none left. */
+static inline int claimWork(uint64_t *ticketOut) {
+    uint64_t ticket = atomic_fetch_add(&audioEngine.workTicket, 1);
+    uint32_t idx = (uint32_t)ticket;
+    *ticketOut = ticket;
+    return idx < ((ticket & ~WORK_INGEST) >> 32) ? (int)idx : -1;
+}
+
+/* Reports finished items. True for the one thread that completes the job (so never for one that did nothing). Only call it when claimWork has run dry: until all claimed items
+ * are reported no new job can start. */
+static inline int reportWork(uint64_t ticket, int numDone) {
+    int total = (int)((ticket & ~WORK_INGEST) >> 32);
+    return numDone > 0 && atomic_fetch_add(&audioEngine.workItemsDone, numDone) + numDone == total;
+}
+
+static void publishWork(uint64_t mode, int numItems, int helpers) {
+    atomic_store(&audioEngine.workItemsDone, 0);
+    atomic_store(&audioEngine.workTicket, mode | (uint64_t)numItems << 32);
+    if (helpers > numItems - 1) {
+        helpers = numItems - 1;
+    }
+    if (helpers > audioEngine.numWorkers) {
+        helpers = audioEngine.numWorkers;
+    }
+    for (int w = 0; w < helpers; w++) {
+        SDL_SemPost(audioEngine.workerGo[w]);
+    }
+}
 
 /* Decoded notes around each key's play position (a key is only ever advanced by one thread at a time). */
 static NoteCursor audioNoteCursors[128];

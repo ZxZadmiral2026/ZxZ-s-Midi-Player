@@ -61,7 +61,7 @@ static void renderFrame(AppState *app, int uiScale, int barH, int rollTop, int r
     drawRect(0, rollBot, canvas.width, canvas.height - rollBot, 0x0B0D12);
 
     if (app->song) {
-        drawNotesCpu(app->song, rollTop, rollBot, viewTime, app->spanSec, app->colorByTrack);
+        drawNotesCpu(app->song, rollTop, rollBot, viewTime, app->spanSec, app->colorMode);
     } else {
         drawRect(0, rollTop, canvas.width, rollBot - rollTop, 0x0B0D12);
         for (int k = 0; k < 128; k += 12) {
