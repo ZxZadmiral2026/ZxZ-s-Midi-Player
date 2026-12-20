@@ -459,6 +459,7 @@ struct tsf_voice
 	unsigned int playIndex, loopStart, loopEnd;
 	struct tsf_voice_envelope ampenv, modenv;
 	struct tsf_voice_lowpass lowpass;
+	float lpFres; /* cutoff (cents) the stored lowpass coefficients were built for; skips the rebuild when it has not moved */
 	struct tsf_voice_lfo modlfo, viblfo;
 	int fxPos; /* samples since the last effect-grid edge (0..63): envelopes/LFOs/filter update on a grid anchored at the voice's own start, not at each render call */
 };
@@ -478,7 +479,17 @@ struct tsf_channels
 
 static double tsf_timecents2Secsd(double timecents) { return TSF_POW(2.0, timecents / 1200.0); }
 static float tsf_timecents2Secsf(float timecents) { return TSF_POWF(2.0f, timecents / 1200.0f); }
-static float tsf_cents2Hertz(float cents) { return 8.176f * TSF_POWF(2.0f, cents / 1200.0f); }
+/* 2^x for float x: split x = n + f with f in [-0.5,0.5], degree-7 Taylor of e^(f ln2) (max relative error 7e-9, far below float eps), scale by 2^n. */
+static float tsf_fexp2(float x)
+{
+	if (x < -126.f) x = -126.f; else if (x > 126.f) x = 126.f;
+	int n = (int)(x + (x >= 0 ? 0.5f : -0.5f));
+	double y = (double)(x - (float)n) * 0.6931471805599453;
+	double p = 1.0 + y * (1.0 + y * (0.5 + y * (1.0 / 6 + y * (1.0 / 24 + y * (1.0 / 120 + y * (1.0 / 720 + y * (1.0 / 5040)))))));
+	union { float f; unsigned int u; } sc; sc.u = (unsigned int)(n + 127) << 23;
+	return (float)p * sc.f;
+}
+static float tsf_cents2Hertz(float cents) { return 8.176f * tsf_fexp2(cents / 1200.0f); }
 static float tsf_decibelsToGain(float db) { return (db > -100.f ? TSF_POWF(10.0f, db * 0.05f) : 0); }
 static float tsf_gainToDecibels(float gain) { return (gain <= .00001f ? -100.f : (float)(20.0 * TSF_LOG10(gain))); }
 
@@ -1164,7 +1175,15 @@ static void tsf_voice_lowpass_setup(struct tsf_voice_lowpass* e, float Fc)
 {
 	// Lowpass filter from http://www.earlevel.com/main/2012/11/26/biquad-c-source-code/
 	double q = (double)e->QInv;
-	double K = TSF_TAN(TSF_PI * (double)Fc), KK = K * K;
+	/* tan(pi Fc) for Fc < 0.5: the [7/6] Pade approximant on [0, pi/4] (max relative error 2e-13) and tan(x) = 1/tan(pi/2 - x) above it */
+	double K, KK;
+	{
+		double x = TSF_PI * (double)Fc; int inv = x > 0.7853981633974483; if (inv) x = 1.5707963267948966 - x;
+		double x2 = x * x;
+		K = x * (135135.0 - x2 * (17325.0 - x2 * (378.0 - x2))) / (135135.0 - x2 * (62370.0 - x2 * (3150.0 - 28.0 * x2)));
+		if (inv) K = 1.0 / K;
+		KK = K * K;
+	}
 	double norm = 1.0 / (1.0 + K * q + KK);
 	double a0 = KK * norm;
 	e->a0 = (float)a0;
@@ -1539,6 +1558,7 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 		if (dynamicLowpass)
 		{
 			float fres = tmpInitialFilterFc + v->modlfo.level * tmpModLfoToFilterFc + v->modenv.level * tmpModEnvToFilterFc;
+			if (fres == v->lpFres) goto lowpass_done; /* cutoff has not moved since the last chunk (modulation envelope in sustain / finished): coefficients still valid */
 			/* (fres, Q, rate) -> coefficients is a pure function; the pow() + tan() it needs per voice per 64 samples are memoised */
 			static TSF_TLS struct { float fres, q, rate; int act; float a0, a1, b1, b2; } memo[1024]; /* per thread: workers render in parallel */
 			unsigned h; { unsigned a, b; memcpy(&a, &fres, 4); memcpy(&b, &tmpLowpass.QInv, 4); h = ((a * 2654435761u) ^ (b * 40503u)) >> 6 & 1023u; }
@@ -1554,7 +1574,9 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 				memo[h].fres = fres; memo[h].q = tmpLowpass.QInv; memo[h].rate = tmpSampleRate; memo[h].act = tmpLowpass.active;
 				memo[h].a0 = tmpLowpass.a0; memo[h].a1 = tmpLowpass.a1; memo[h].b1 = tmpLowpass.b1; memo[h].b2 = tmpLowpass.b2;
 			}
+			v->lpFres = fres;
 		}
+		lowpass_done:
 
 		if (dynamicPitchRatio)
 		{
@@ -1965,7 +1987,7 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 		// Setup envelopes.
 		tsf_voice_envelope_setup(&voice->ampenv, &region->ampenv, key, midiVelocity, TSF_TRUE, f->outSampleRate);
 		tsf_voice_envelope_setup(&voice->modenv, &region->modenv, key, midiVelocity, TSF_FALSE, f->outSampleRate);
-		voice->fxPos = 0;
+		voice->fxPos = 0; voice->lpFres = -1e30f;
 
 		// Setup lowpass filter.
 		lowpassFc = (region->initialFilterFc <= 13500 ? tsf_cents2Hertz((float)region->initialFilterFc) / f->outSampleRate : 1.0f);

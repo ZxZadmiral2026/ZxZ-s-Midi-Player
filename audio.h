@@ -466,7 +466,7 @@ static void voiceInitFromReg(struct tsf_voice *v, int key, int ch, int vel, floa
     float fv = velc(vel);
     float velGainDB = tsf_gainToDecibels(gain) - tsf_gainToDecibels(1.0f / fv);
     float baseGainDB = info->baseGainDB + velGainDB;
-    v->region = rg; v->playingPreset = info->presetIdx; v->playingKey = key; v->playingChannel = ch & 15; v->playIndex = tag; v->heldSustain = 0; v->fxPos = 0;
+    v->region = rg; v->playingPreset = info->presetIdx; v->playingKey = key; v->playingChannel = ch & 15; v->playIndex = tag; v->heldSustain = 0; v->fxPos = 0; v->lpFres = -1e30f;
     v->noteGainDB = baseGainDB + c->gainDB;
     v->noteGain = c->gain > 1e-6f ? tsf_decibelsToGain(v->noteGainDB) : 0.f;
     double note = key + rg->transpose + rg->tune / 100.0;
