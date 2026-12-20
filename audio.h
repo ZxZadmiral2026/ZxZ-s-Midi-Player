@@ -17,8 +17,6 @@
  *    O(1) swap-remove), precomputed regionRemain() (no audio-thread calloc, loop-aware), proactive fusion of quiet
  *    released tails, and in-place retriggers whose crossfade tail is clamped to the gap until the next retrigger
  *    (total tail render cost per voice per block <= BLOCK + TAIL_MAX).
- *  - The limiter holds its gain for 80 ms after a peak and recovers over 400 ms, so subsonic notes (50 ms per cycle at 20 Hz) cannot ride it.
- *  - Velocity -> amplitude is (vel/127)^VELEXP (default 2.0, see the define); the note loop reads it from a table.
  *  - Quality is fixed (no load governor). The ring target grows after an underrun and shrinks again when things are calm.
  *  - Lookahead peak limiter (1.3 ms) instead of an instant-attack gain clamp.
  */
@@ -47,19 +45,6 @@
                             (try -DBLOCK=128 .. 2048). With no song playing the engine renders GRAIN-sized blocks for live-key latency. */
 #endif
 #define MAXL 1024        /* Voices/key limit (UI allows 1..1024) */
-#ifndef VELEXP
-#define VELEXP 2.0f      /* velocity -> amplitude = (vel/127)^VELEXP. 1: linear (TSF). 2: the SF2 / FluidSynth default (concave, 960 cB), -12 dB at vel 64.
-                            2.5: steeper than that, -15 dB at vel 64 and -30 dB at vel 32. 3: cubic, -18 dB / -36 dB. */
-#endif
-static float velLut[128]; /* built once; the note loop asks for it per note */
-static void velInit(void) { for (int v = 0; v < 128; v++) velLut[v] = VELEXP == 1.f ? v / 127.f : powf(v / 127.f, VELEXP); }
-static inline float velAmp(int v) { return velLut[v & 127]; }
-#ifndef LIM_HOLD_MS
-#define LIM_HOLD_MS 80   /* limiter: after the gain was pulled down it is held for this long (longer than one cycle of the lowest notes, 20 Hz = 50 ms) */
-#endif
-#ifndef LIM_REL_MS
-#define LIM_REL_MS 400   /* limiter: then it recovers with this time constant (it was 83 ms, short enough to follow a subsonic cycle and pump the gain) */
-#endif
 #define MAXR 6           /* SoundFont regions sounding at once for one key+velocity (layers/stereo pairs) */
 #define IDLE_TARGET 1536u /* ring fill kept while no song plays: must exceed the device callback size (1024 frames) or every callback underruns */
 #define RINGF 16384u     /* output ring, frames (power of two, multiple of BLOCK) */
@@ -185,7 +170,7 @@ static struct {
     float synthStep[128], synthSlow[128], synthFast, synthGain[128];
     float drum, drumPend; int drumAt; uint32_t rng;
     /* limiter */
-    float dly[LA][2], nd[LA + 1]; double gsum, gm[LA]; float gr; int di, ni, gi, limHold; int nolimit;
+    float dly[LA][2], nd[LA + 1]; double gsum, gm[LA]; float gr; int di, ni, gi; int nolimit;
     /* output ring */
     float ring[RINGF * 2]; struct { double pos; float speed; } stamp[NSTAMP];
     atomic_uint wr, rd, flushGen, flushPos; unsigned rdl, cbGen;
@@ -469,14 +454,19 @@ static void applyChFilterToVoice(struct tsf_voice *v, const VT *t, const ChState
         v->lowpass.a0 = v->lowpass.a1 = v->lowpass.b1 = v->lowpass.b2 = 0.f;
     }
 }
+/* Velocity -> amplitude. Was linear (vel/127); now squared, a steeper, more piano-like curve. Every amplitude and energy bookkeeping site goes through this. */
+#ifndef VEL_CURVE_POW2
+#define VEL_CURVE_POW2 1
+#endif
+static inline float velc(int vel) { float x = vel / 127.f; return VEL_CURVE_POW2 ? x * x : x; }
 static void voiceInitFromReg(struct tsf_voice *v, int key, int ch, int vel, float gain, double adv, unsigned tag, const RegInfo *info, VT *vtOut) {
     tsf *f = E.sf;
     const ChState *c = &E.ch[ch & 15];
     struct tsf_region *rg = (struct tsf_region *)info->rg;
-    float fv = velAmp(vel);
+    float fv = velc(vel);
     float velGainDB = tsf_gainToDecibels(gain) - tsf_gainToDecibels(1.0f / fv);
     float baseGainDB = info->baseGainDB + velGainDB;
-    v->region = rg; v->playingPreset = info->presetIdx; v->playingKey = key; v->playingChannel = ch & 15; v->playIndex = tag; v->heldSustain = 0;
+    v->region = rg; v->playingPreset = info->presetIdx; v->playingKey = key; v->playingChannel = ch & 15; v->playIndex = tag; v->heldSustain = 0; v->fxPos = 0;
     v->noteGainDB = baseGainDB + c->gainDB;
     v->noteGain = c->gain > 1e-6f ? tsf_decibelsToGain(v->noteGainDB) : 0.f;
     double note = key + rg->transpose + rg->tune / 100.0;
@@ -518,7 +508,7 @@ static int voiceOnCh(int key, int ch, int vel, float gain, Slot *s, int delay, d
     if (!E.freeTop[key]) return 0;
     const KeyReg *kr = &E.presets[pi].keyReg[key];
     struct tsf_voice *base = f->voices + (size_t)key * E.V;
-    float fv = velAmp(vel);
+    float fv = velc(vel);
     int maxR = E.effMaxR > 0 && E.effMaxR < E.R ? E.effMaxR : E.R;
     for (int ri = 0; ri < kr->n && s->nv < maxR; ri++) {
         const RegInfo *info = kr->r[ri];
@@ -832,10 +822,10 @@ static void queueRetrig(int key, int vi, int ch, int off, int vel, float gain, d
     if (t->rtail >= 0) {
         Retrig *prev = &E.rb[key][t->rtail];
         if (E.rn[key] >= RMAX || (off >= prev->off && off - prev->off < E.effRmin)) {
-            float pa = prev->gain * velAmp(prev->vel), na = gain * velAmp(vel);
+            float pa = prev->gain * velc(prev->vel), na = gain * velc(vel);
             float tot = sqrtf(pa * pa + na * na);
             if (vel > prev->vel) { prev->vel = vel; prev->info = info; prev->ch = ch; }
-            float pfv = velAmp(prev->vel);
+            float pfv = velc(prev->vel);
             float ng = tot / (pfv > 0 ? pfv : 1.f);
             prev->gain = ng > GMAX ? GMAX : ng;
             if (off > prev->off && E.rn[key] >= RMAX) { prev->off = off; prev->adv = adv; }
@@ -903,7 +893,7 @@ static int trigger(int key, int ch, int vel, float end, float gainIn, int delay,
     int pi = E.ch[ch].presetIdx;
     if (pi < 0 || pi >= E.npresets) return 0;
     if (E.ch[ch].gain <= 1e-6f) return 0; /* muted by CC7/CC11 = 0 */
-    float vn = velAmp(vel), g = gainIn > 0 ? gainIn : 1.f;
+    float vn = velc(vel), g = gainIn > 0 ? gainIn : 1.f;
     if (g > GMAX) g = GMAX;
     KeyRing *r = &E.kr[key]; float carry = 0;
     const KeyReg *kr = &E.presets[pi].keyReg[key]; const RegInfo *match[MAXR]; int need = 0;
@@ -1194,7 +1184,7 @@ static void eventEx(int key, int ch, int vel, float gain, float end, double o, i
     if (end > E.held[key]) E.held[key] = end;
     E.keyCh[key] = ch;
     if (!E.sf) { /* built-in synth: every note is a kick, scaled by channel volume/expression */
-        int n = E.kn[key]; Kick *k = E.kb[key]; float vn = vel / 127.f, a = 0.18f * vn * vn * gain * E.ch[ch].gain;
+        int n = E.kn[key]; Kick *k = E.kb[key]; float vn = velc(vel), a = 0.18f * vn * vn * gain * E.ch[ch].gain;
         if (a <= 1e-6f) return;
         if (n && (off - k[n - 1].off < KMIN || n == KMAX)) k[n - 1].a = sqrtf(k[n - 1].a * k[n - 1].a + a * a);
         else { k[n] = (Kick){off, a}; E.kn[key] = n + 1; }
@@ -1204,12 +1194,12 @@ static void eventEx(int key, int ch, int vel, float gain, float end, double o, i
     Slot *last = newestSlot(key);
     if (!EXACT && last && !last->rel && abs - last->t0 < last->win && slotAlive(last)) {
         if (end > last->end) last->end = end;
-        kick(key, last, off, velAmp(vel) * gain);
+        kick(key, last, off, velc(vel) * gain);
         return;
     }
     if (*trigsLeft <= 0 && last && !last->rel && slotAlive(last)) {
         if (end > last->end) last->end = end;
-        kick(key, last, off, velAmp(vel) * gain);
+        kick(key, last, off, velc(vel) * gain);
         return;
     }
     int d = o <= 0 ? 0 : (int)ceil(o); if (d > E.bn - 1) d = E.bn - 1;
@@ -1219,7 +1209,7 @@ static void eventEx(int key, int ch, int vel, float gain, float end, double o, i
         last = newestSlot(key);
         if (last && !last->rel && slotAlive(last)) {
             if (end > last->end) last->end = end;
-            kick(key, last, off, velAmp(vel) * gain);
+            kick(key, last, off, velc(vel) * gain);
         }
     }
 }
@@ -1300,7 +1290,7 @@ static void advanceKey(int key) {
                     continue;
                 }
             }
-            float vn = velAmp(v);
+            float vn = velc(v);
             float e = END(q);
             if (!hasPitched) { firstO = (q->s.sec - E.bpos) * RATE / E.bspd; maxCh = ch; hasPitched = 1; }
             sumSq += (double)vn * vn;
@@ -1321,7 +1311,7 @@ static void advanceKey(int key) {
         }
         (void)bStart;
         if (hasPitched && maxVel > 0) {
-            float mvn = velAmp(maxVel);
+            float mvn = velc(maxVel);
             float gain = (float)sqrt(sumSq) / mvn;
             if (gain > GMAX) gain = GMAX;
             eventEx(key, maxCh, maxVel, gain, maxEnd, firstO, cnt > 1 ? cnt - 1 : 0, &trigsLeft);
@@ -1445,7 +1435,7 @@ static void applyRetrig(int id, int key, struct tsf_voice *v, VT *t, const Retri
     }
     t->last = E.clock + cur;
     voiceInitFromReg(v, key, rg->ch, rg->vel, rg->gain, rg->adv, v->playIndex, rg->info, t);
-    t->scale = velAmp(rg->vel) * rg->gain;
+    t->scale = velc(rg->vel) * rg->gain;
     t->fresh = 0;
 }
 static void voiceRenderMono(int id, int key, struct tsf_voice *v, VT *t, const Kick *kb, float *mono, float *outL, float *outR, int n, float curPanL, float curPanR) {
@@ -1670,16 +1660,14 @@ static void synth(float *mix, int n) { /* built-in fallback sound, one oscillato
 }
 /* volume, then a lookahead peak limiter */
 static void finish(float *o, int n) {
-    const float T = 0.9f, REL = 1.f / (RATE * LIM_REL_MS / 1000.f); const int HOLD = RATE * LIM_HOLD_MS / 1000;
+    const float T = 0.9f, REL = 0.00025f;
     for (int j = 0; j < n; j++) {
         float l = o[j * 2] * A.vol, r = o[j * 2 + 1] * A.vol;
         if (E.nolimit) { o[j * 2] = l; o[j * 2 + 1] = r; continue; }
         float pk = fmaxf(fabsf(l), fabsf(r)), need = pk > T ? T / pk : 1.f;
         E.nd[E.ni] = need; E.ni = E.ni == LA ? 0 : E.ni + 1;
         float gmin = 1; for (int k = 0; k <= LA; k++) if (E.nd[k] < gmin) gmin = E.nd[k];
-        if (gmin <= E.gr && gmin < 1.f) { E.gr = gmin; E.limHold = HOLD; } /* a peak at least as demanding as the current gain: hold there */
-        else if (E.limHold > 0) E.limHold--;                                /* holding: no recovery yet */
-        else { float relax = E.gr + (1 - E.gr) * REL; E.gr = gmin < relax ? gmin : relax; }
+        float relax = E.gr + (1 - E.gr) * REL; E.gr = gmin < relax ? gmin : relax;
         E.gsum += E.gr - E.gm[E.gi]; E.gm[E.gi] = E.gr; E.gi = E.gi == LA - 1 ? 0 : E.gi + 1;
         float g = (float)(E.gsum / LA), dl = E.dly[E.di][0], dr = E.dly[E.di][1];
         E.dly[E.di][0] = l; E.dly[E.di][1] = r; E.di = E.di == LA - 1 ? 0 : E.di + 1;
@@ -1794,7 +1782,6 @@ static int engineMain(void *arg) {
     return 0;
 }
 static void audioInitCore(int threads) {
-    velInit();
     E.cm = SDL_CreateMutex(); E.done = SDL_CreateSemaphore(0);
     resetAllChannels();
     E.synthFast = powf(0.975f, 1.f / 8);
