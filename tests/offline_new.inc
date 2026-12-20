@@ -100,9 +100,9 @@ static int offline(int argc, char **argv) {
             for (int key = 0; key < 128; key++) {
                 KeyTrack *k = &audioEngine.song->keys[key];
                 for (uint32_t i = audioEngine.nextNoteIndex[key];
-                     i < k->len && keyNoteAt(k, i)->start.sec < t1;
+                     i < k->len && noteCursorAt(&audioNoteCursors[key], k, i)->startSec < t1;
                      i++, audioEngine.nextNoteIndex[key]++) {
-                    Note *q = keyNoteAt(k, i);
+                    const Note *q = noteCursorAt(&audioNoteCursors[key], k, i);
                     int v = noteVelocity(q);
                     if (v <= audioSettings.minVelocity || noteChannel(q) == 9) continue;
                     RefEvent ev = { noteEndSec(q), key };

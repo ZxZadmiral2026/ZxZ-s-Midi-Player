@@ -881,6 +881,7 @@ static void resetKeyBlockQueues(int key) {
 /* Walk notes on `key` before blockEventLimit with bounded absolute-clock bucket coalescing. */
 static void advanceKeyNotes(int key) {
     const KeyTrack *keyTrack = &audioEngine.song->keys[key];
+    NoteCursor *cursor = &audioNoteCursors[key];
     double limitSec = audioEngine.blockEventLimit;
     uint32_t i = audioEngine.nextNoteIndex[key];
 
@@ -897,15 +898,15 @@ static void advanceKeyNotes(int key) {
     double bucketSec = (double)(coalW > 0 ? coalW : BUCKET_SAMP) * audioEngine.blockSpeed / RATE;
     int useSfDrums = (audioEngine.soundFont && audioEngine.hasDrumKit);
 
-    while (i < keyTrack->len && keyNoteAt(keyTrack, i)->start.sec < limitSec) {
-        const Note *firstNote = keyNoteAt(keyTrack, i);
-        double firstOffset = (firstNote->start.sec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed;
+    while (i < keyTrack->len && noteCursorAt(cursor, keyTrack, i)->startSec < limitSec) {
+        const Note *firstNote = noteCursorAt(cursor, keyTrack, i);
+        double firstOffset = (firstNote->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed;
 
         /* Fast path: when the next note is at least KMIN samples away, emit exact onset. */
         if (coalW == 0 && trigsLeft > 0) {
-            const Note *nextNote = (i + 1 < keyTrack->len) ? keyNoteAt(keyTrack, i + 1) : NULL;
-            int farEnough = !nextNote || nextNote->start.sec >= limitSec ||
-                            (nextNote->start.sec - firstNote->start.sec) * RATE / audioEngine.blockSpeed >= KMIN;
+            const Note *nextNote = (i + 1 < keyTrack->len) ? noteCursorAt(cursor, keyTrack, i + 1) : NULL;
+            int farEnough = !nextNote || nextNote->startSec >= limitSec ||
+                            (nextNote->startSec - firstNote->startSec) * RATE / audioEngine.blockSpeed >= KMIN;
             if (farEnough) {
                 i++;
                 int vel = noteVelocity(firstNote);
@@ -918,7 +919,7 @@ static void advanceKeyNotes(int key) {
                         continue;
                     }
                     if (!useSfDrums) {
-                        recordFallbackDrumHit(key, vel, firstNote->start.sec);
+                        recordFallbackDrumHit(key, vel, firstNote->startSec);
                         continue;
                     }
                 }
@@ -936,8 +937,8 @@ static void advanceKeyNotes(int key) {
         if (bucketEnd > limitSec) {
             bucketEnd = limitSec;
         }
-        if (bucketEnd <= firstNote->start.sec) {
-            bucketEnd = firstNote->start.sec + bucketSec * 0.1;
+        if (bucketEnd <= firstNote->startSec) {
+            bucketEnd = firstNote->startSec + bucketSec * 0.1;
         }
 
         double sumSq = 0.0;
@@ -949,9 +950,9 @@ static void advanceKeyNotes(int key) {
         double onsetOffset = firstOffset;
         int hasPitched = 0;
 
-        for (; i < keyTrack->len && keyNoteAt(keyTrack, i)->start.sec < bucketEnd; i++) {
+        for (; i < keyTrack->len && noteCursorAt(cursor, keyTrack, i)->startSec < bucketEnd; i++) {
             scanned++;
-            const Note *note = keyNoteAt(keyTrack, i);
+            const Note *note = noteCursorAt(cursor, keyTrack, i);
             int vel = noteVelocity(note);
             int ch = noteChannel(note);
             if (vel <= audioSettings.minVelocity) {
@@ -964,7 +965,7 @@ static void advanceKeyNotes(int key) {
                     continue;
                 }
                 if (!useSfDrums) {
-                    recordFallbackDrumHit(key, vel, note->start.sec);
+                    recordFallbackDrumHit(key, vel, note->startSec);
                     if (scanned >= BUCKET_SCAN_CAP) { i++; break; }
                     continue;
                 }
@@ -973,7 +974,7 @@ static void advanceKeyNotes(int key) {
             float vn = velocityCurve(vel);
             float endSec = noteEndSec(note);
             if (!hasPitched) {
-                onsetOffset = (note->start.sec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed;
+                onsetOffset = (note->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed;
                 maxCh = ch;
                 hasPitched = 1;
             }
@@ -988,7 +989,7 @@ static void advanceKeyNotes(int key) {
             count++;
 
             if (sumSq >= GMAX2 || scanned >= BUCKET_SCAN_CAP) {
-                uint32_t jumpIdx = findKeyStartIndex(keyTrack, (float)bucketEnd);
+                uint32_t jumpIdx = findKeyStartIndex(cursor, keyTrack, (float)bucketEnd);
                 if (jumpIdx > i + 1) {
                     uint32_t blkStart = (i + 1) / KEY_BLOCK_SIZE;
                     uint32_t blkEnd = (jumpIdx - 1) / KEY_BLOCK_SIZE;
@@ -997,7 +998,7 @@ static void advanceKeyNotes(int key) {
                             maxEnd = keyTrack->blockMaxEnd[b];
                         }
                     }
-                    float lastEnd = noteEndSec(keyNoteAt(keyTrack, jumpIdx - 1));
+                    float lastEnd = noteEndSec(noteCursorAt(cursor, keyTrack, jumpIdx - 1));
                     if (lastEnd > maxEnd) {
                         maxEnd = lastEnd;
                     }
@@ -1054,10 +1055,10 @@ static void advanceSongBlock(int frames) {
     for (int key = 0; key < 128; key++) {
         const KeyTrack *kt = &audioEngine.song->keys[key];
         uint32_t nextIdx = audioEngine.nextNoteIndex[key];
-        int hasEvents = (nextIdx < kt->len && keyNoteAt(kt, nextIdx)->start.sec < audioEngine.blockEventLimit);
+        int hasEvents = (nextIdx < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx)->startSec < audioEngine.blockEventLimit);
         if (hasEvents) {
             audioEngine.ingestKeys[audioEngine.numIngestKeys++] = key;
-            if (nextIdx + 16 < kt->len && keyNoteAt(kt, nextIdx + 16)->start.sec < audioEngine.blockEventLimit) {
+            if (nextIdx + 16 < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx + 16)->startSec < audioEngine.blockEventLimit) {
                 needParallel = 1;
             }
         } else {

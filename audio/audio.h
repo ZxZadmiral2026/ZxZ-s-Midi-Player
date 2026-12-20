@@ -77,7 +77,7 @@ static void seekAudioTo(double targetSec) {
 
     for (int key = 0; key < 128; key++) {
         audioEngine.nextNoteIndex[key] = audioEngine.song
-                                             ? findKeyStartIndex(&audioEngine.song->keys[key], (float)audioEngine.pos)
+                                             ? findKeyStartIndex(&audioNoteCursors[key], &audioEngine.song->keys[key], (float)audioEngine.pos)
                                              : 0;
         audioEngine.keyHeldUntilSec[key] = 0.f;
         audioEngine.synthAmp[key] = 0.f;
@@ -206,6 +206,10 @@ static double audioGetPosition(void) {
     return atomic_load(&audioEngine.heardPosQ14) / 16384.0;
 }
 
+static int audioIsMoving(void) {
+    return atomic_load(&audioEngine.heardMoving);
+}
+
 static int audioIsPlaying(void) {
     return atomic_load(&audioEngine.playingPublished);
 }
@@ -246,6 +250,7 @@ static void pullAudioFromRing(float *dst, int frames) {
         const PositionStamp *stamp = &audioEngine.stamps[(lastFrame / GRAIN) % NSTAMP];
         double heardSec = stamp->pos + (double)((lastFrame % GRAIN) + 1) * stamp->speed / RATE;
         atomic_store(&audioEngine.heardPosQ14, (int)lround(heardSec * 16384.0));
+        atomic_store(&audioEngine.heardMoving, stamp->speed > 0.f);
     }
 
     audioEngine.localReadPos += (unsigned)take;

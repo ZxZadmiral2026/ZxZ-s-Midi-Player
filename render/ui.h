@@ -46,6 +46,7 @@ typedef struct {
     Uint64 prevCounter;
     Uint64 lastAudioChangeCounter;
     double lastAudioPos;
+    double audioRunFrom; /* audio position before the last change */
     double shownPos;
     long testFrame;
     int testQuitFrames;
@@ -369,8 +370,7 @@ static void handleMouseEvent(AppState *app, const SDL_Event *ev, int uiScale, in
         } else if (mx > canvas.width - 130 * uiScale && my < barH + 30 * uiScale) {
             app->openSfRequested = 1;
         } else if (my >= rollBot) {
-            int key = mx * 128 / canvas.width;
-            if (key > 127) key = 127;
+            int key = keyAtPoint(mx, my - rollBot, canvas.height - rollBot);
             app->mouseKey = key;
             audioStrikeKey(key, 1);
         }
@@ -456,8 +456,11 @@ static void processPendingRequests(AppState *app) {
     }
 }
 
-/* Smooth display clock: track audio playback position and interpolate between callbacks. */
+/* Smooth display clock. The audio position only moves once per device buffer, to where that buffer ends, so the position being
+ * heard runs from the previous value to the current one in the meantime. A pause needs no special case: the last buffer plays
+ * out and the position rests at its end; after a resume it starts to move with the first buffer that holds music again. */
 static double updateDisplayClock(AppState *app, int *playingOut) {
+    const double bufferSec = 1024.0 / RATE;
     Uint64 now = SDL_GetPerformanceCounter();
     double dt = (double)(now - app->prevCounter) / (double)app->perfFreq;
     app->prevCounter = now;
@@ -465,26 +468,39 @@ static double updateDisplayClock(AppState *app, int *playingOut) {
         app->fps = app->fps * 0.95 + 0.05 / dt;
     }
 
+    double speed = audioSettings.speed;
     double audioPos = audioGetPosition();
-    int playing = audioIsPlaying();
+    int moving = audioIsMoving();
     if (audioPos != app->lastAudioPos) {
+        double step = audioPos - app->lastAudioPos;
+        /* after a seek there is no previous position to run from */
+        int jumped = step < 0.0 || step > 5.0 * bufferSec * speed;
+        app->audioRunFrom = !jumped ? app->lastAudioPos : moving ? audioPos - bufferSec * speed : audioPos;
         app->lastAudioPos = audioPos;
         app->lastAudioChangeCounter = now;
     }
 
-    if (playing) {
-        double target = audioPos + (double)(now - app->lastAudioChangeCounter) / (double)app->perfFreq * audioSettings.speed;
-        app->shownPos += dt * audioSettings.speed;
-        if (fabs(target - app->shownPos) > 0.08) {
-            app->shownPos = target;
-        } else {
-            app->shownPos += (target - app->shownPos) * 0.05;
-        }
-    } else {
-        app->shownPos = audioPos;
+    /* while the song runs, a late buffer may be bridged by one more buffer length, but never by more */
+    double target = app->audioRunFrom + (double)(now - app->lastAudioChangeCounter) / (double)app->perfFreq * speed;
+    double limit = audioPos + (moving ? bufferSec * speed : 0.0);
+    if (target > limit) {
+        target = limit;
     }
 
-    double viewTime = playing ? (app->shownPos - 1024.0 / RATE * audioSettings.speed) : app->shownPos;
+    if (fabs(target - app->shownPos) > 0.08 * (speed > 1.0 ? speed : 1.0)) {
+        app->shownPos = target;
+    } else if (moving) {
+        app->shownPos += dt * speed;
+        app->shownPos += (target - app->shownPos) * 0.05;
+    } else if (app->shownPos < target) {
+        /* play out the last buffer; being slightly ahead of it is left alone, so nothing runs backwards */
+        app->shownPos += dt * speed;
+        if (app->shownPos > target) {
+            app->shownPos = target;
+        }
+    }
+
+    double viewTime = app->shownPos;
     const char *viewEnv = SDL_getenv("APLUS_VIEW");
     if (viewEnv) {
         const char *stepEnv = SDL_getenv("APLUS_STEP");
@@ -498,31 +514,35 @@ static double updateDisplayClock(AppState *app, int *playingOut) {
         app->running = 0;
     }
 
-    *playingOut = playing;
+    *playingOut = audioIsPlaying();
     return viewTime;
 }
 
 static void drawPianoKeyboard(int rollBot, int keyboardHeight, const uint32_t *activeKeys) {
-    drawRect(0, rollBot - 2, canvas.width, 2, 0xC8324B);
-    for (int k = 0; k < 128; k++) {
-        int x = k * canvas.width / 128;
-        int w = (k + 1) * canvas.width / 128 - x;
-        uint32_t color;
-        if (activeKeys[k]) {
-            color = activeKeys[k] & 0xFFFFFFu;
-        } else if (audioSettings.liveKeys[k]) {
-            color = 0x4DA3FF;
-        } else if (isBlackKey(k)) {
-            color = 0x20232B;
-        } else {
-            color = 0xE8EAF0;
-        }
-        drawRect(x, rollBot, w, keyboardHeight, color);
-        drawRect(x, rollBot, 1, keyboardHeight, 0x555A66);
-        if (isBlackKey(k)) {
-            drawRect(x, rollBot + keyboardHeight * 2 / 3, w, keyboardHeight / 3, 0xC8CAD2);
+    for (int black = 0; black < 2; black++) { /* white keys first, black keys on top */
+        int h = black ? blackKeyHeight(keyboardHeight) : keyboardHeight;
+        for (int k = 0; k < 128; k++) {
+            if (isBlackKey(k) != black) {
+                continue;
+            }
+            int x = keyLayout.x[k];
+            int w = keyLayout.w[k];
+            uint32_t color = black ? 0x20232B : 0xE8EAF0;
+            if (activeKeys[k]) {
+                color = activeKeys[k] & 0xFFFFFFu;
+            } else if (audioSettings.liveKeys[k]) {
+                color = 0x4DA3FF;
+            }
+            if (black) {
+                drawRect(x, rollBot, w, h, 0x0B0D12); /* outline, keeps lit keys apart from lit neighbours */
+                drawRect(x + (w > 3), rollBot, w > 3 ? w - 2 : w, h - 1, color);
+            } else {
+                drawRect(x, rollBot, w, h, color);
+                drawRect(x, rollBot, 1, h, 0x9A9EA9); /* the joint with the key to the left */
+            }
         }
     }
+    drawRect(0, rollBot - 2, canvas.width, 2, 0xC8324B);
 }
 
 static void drawNoteSizeSlider(int uiScale, int barH, double spanSec) {

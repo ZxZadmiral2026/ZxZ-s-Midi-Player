@@ -396,7 +396,8 @@ static struct {
     atomic_uint flushPos;
     unsigned localReadPos;
     unsigned cbFlushGen;
-    atomic_int heardPosQ14;
+    atomic_int heardPosQ14;    /* song position at the end of the last device buffer */
+    atomic_int heardMoving;    /* whether the song was running there (a pause is heard later than it is made) */
     atomic_int playingPublished;
     atomic_uint underruns;
 
@@ -446,5 +447,8 @@ static struct {
     .effKeyDsp     = 1,
     .playTarget    = 2048
 };
+
+/* Decoded notes around each key's play position (a key is only ever advanced by one thread at a time). */
+static NoteCursor audioNoteCursors[128];
 
 #endif /* APLUS_AUDIO_CONFIG_H */

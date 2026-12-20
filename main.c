@@ -56,6 +56,7 @@ static void renderFrame(AppState *app, int uiScale, int barH, int rollTop, int r
 
     canvas.pixels = lockedPixels;
     canvas.pitch = pitchBytes / 4;
+    updateKeyLayout();
     drawRect(0, 0, canvas.width, rollTop, 0x0B0D12);
     drawRect(0, rollBot, canvas.width, canvas.height - rollBot, 0x0B0D12);
 
@@ -64,7 +65,7 @@ static void renderFrame(AppState *app, int uiScale, int barH, int rollTop, int r
     } else {
         drawRect(0, rollTop, canvas.width, rollBot - rollTop, 0x0B0D12);
         for (int k = 0; k < 128; k += 12) {
-            drawRect(k * canvas.width / 128, rollTop, 1, rollBot - rollTop, 0x1C2030);
+            drawRect(keyLayout.x[k], rollTop, 1, rollBot - rollTop, 0x1C2030);
         }
         memset(cpuDrawPool.activeKeys, 0, sizeof cpuDrawPool.activeKeys);
     }

@@ -83,6 +83,62 @@ static inline int isBlackKey(int midiKey) {
     return note == 1 || note == 3 || note == 6 || note == 8 || note == 10;
 }
 
+/* Horizontal layout shared by the keyboard, the note lanes and the mouse: white keys split the width evenly and touch, each
+ * black key sits centred on the joint of its two white neighbours. */
+typedef struct {
+    int width; /* canvas width the layout was made for */
+    int x[128];
+    int w[128];
+} KeyLayout;
+
+static KeyLayout keyLayout;
+
+static void updateKeyLayout(void) {
+    if (keyLayout.width == canvas.width) {
+        return;
+    }
+    keyLayout.width = canvas.width;
+    int numWhite = 0;
+    for (int k = 0; k < 128; k++) {
+        numWhite += !isBlackKey(k);
+    }
+    int blackW = (canvas.width * 6 + numWhite * 5) / (numWhite * 10); /* 0.6 white keys */
+    if (blackW < 1) {
+        blackW = 1;
+    }
+    for (int k = 0, white = 0; k < 128; k++) {
+        int x = white * canvas.width / numWhite; /* left edge of white key `white`, also the joint before it */
+        if (isBlackKey(k)) {
+            keyLayout.x[k] = x - blackW / 2;
+            keyLayout.w[k] = blackW;
+        } else {
+            white++;
+            keyLayout.x[k] = x;
+            keyLayout.w[k] = white * canvas.width / numWhite - x;
+        }
+    }
+}
+
+static inline int blackKeyHeight(int keyboardHeight) {
+    return keyboardHeight * 5 / 8;
+}
+
+/* Key under a point of the keyboard; y counts from its top edge. */
+static int keyAtPoint(int x, int y, int keyboardHeight) {
+    updateKeyLayout();
+    int hit = 0;
+    for (int k = 0; k < 128; k++) {
+        int inside = (x >= keyLayout.x[k] && x < keyLayout.x[k] + keyLayout.w[k]);
+        if (inside && isBlackKey(k) && y < blackKeyHeight(keyboardHeight)) {
+            return k;
+        }
+        if (inside && !isBlackKey(k)) {
+            hit = k;
+        }
+    }
+    return hit;
+}
+
 static inline int skipFind(int *skip, int idx) {
     while (skip[idx] != idx) {
         skip[idx] = skip[skip[idx]];
@@ -118,11 +174,22 @@ typedef struct {
 
 static CpuScrollCache cpuScrollCache;
 
-/* Worker pool for drawing the 128 independent key columns in parallel. */
+/* Worker pool for drawing the note lanes in parallel. Black lanes overlap their white neighbours, so a work unit is a run of
+ * keys between two white keys without a black one in between (C..E or F..B): units never touch the same pixels. */
+#define KEY_GROUPS 22 /* 10 octaves and C..E, F..G of the eleventh */
+
+static inline int keyGroupStart(int group) {
+    int start = group / 2 * 12 + (group & 1) * 5;
+    return start < 128 ? start : 128;
+}
+
+/* Blocks decoded for drawing. Each key looks at two places: the rows scrolling in and the play line. */
+static NoteCursor drawNoteCursors[128][2];
+
 typedef struct {
     SDL_sem *go[MAX_DRAW_THREADS];
     SDL_sem *done;
-    SDL_atomic_t nextKey;
+    SDL_atomic_t nextGroup;
     int numThreads;
     int height;
     int byTrack;
@@ -142,7 +209,7 @@ typedef struct {
 
 static CpuDrawPool cpuDrawPool;
 
-static void drawKeyColumn(const KeyTrack *key, int x, int width, int height,
+static void drawKeyColumn(NoteCursor *cursor, const KeyTrack *key, int x, int width, int height,
                           int rowLo, int rowHi, double originTime, long long scrollRows,
                           double pixelsPerSec, int byTrack, int *skip,
                           uint32_t *layer, int ringOffset) {
@@ -161,12 +228,13 @@ static void drawKeyColumn(const KeyTrack *key, int x, int width, int height,
     }
 
     uint32_t loIdx = loBlock * KEY_BLOCK_SIZE;
-    uint32_t lastIdx = findKeyStartIndex(key, (float)(queryBase + (double)(rowHi + 1) / pixelsPerSec));
+    uint32_t lastIdx = findKeyStartIndex(cursor, key, (float)(queryBase + (double)(rowHi + 3) / pixelsPerSec)); /* a bit above: outlines depend on the next note */
 
     for (int i = 0; i <= height; i++) {
         skip[i] = (i < rowLo) ? rowLo : i; /* rows outside strip count as already painted */
     }
     int rowsLeft = rowHi - rowLo;
+    long long nextRow = height + 4LL; /* where the following note starts */
 
     for (uint32_t i = lastIdx; i > loIdx && rowsLeft > 0;) {
         if (i % KEY_BLOCK_SIZE == 0) {
@@ -176,17 +244,19 @@ static void drawKeyColumn(const KeyTrack *key, int x, int width, int height,
                 i -= KEY_BLOCK_SIZE;
                 continue;
             }
-            long long r0 = (long long)floor((keyNoteAt(key, blk * KEY_BLOCK_SIZE)->start.sec - originTime) * pixelsPerSec) - scrollRows;
+            long long r0 = (long long)floor((key->blocks[blk].startSec - originTime) * pixelsPerSec) - scrollRows;
             long long r1 = (long long)floor(blockEndRow) - scrollRows + 1;
+            long long blockRow = r0;
             if (r0 < 0) r0 = 0;
             if (r1 > rowHi) r1 = rowHi;
             if (r0 >= r1 || (int)r0 >= rowHi || skipFind(skip, (int)r0) >= (int)r1) {
+                nextRow = blockRow;
                 i -= KEY_BLOCK_SIZE;
                 continue;
             }
         }
 
-        const Note *note = keyNoteAt(key, --i);
+        const Note *note = noteCursorAt(cursor, key, --i);
         double endPos = (noteEndSec(note) - originTime) * pixelsPerSec;
         if (endPos <= (double)scrollRows) {
             continue;
@@ -198,7 +268,7 @@ static void drawKeyColumn(const KeyTrack *key, int x, int width, int height,
         }
 
         /* r counts rows upward from the keyboard line */
-        long long q0 = (long long)floor((note->start.sec - originTime) * pixelsPerSec) - scrollRows;
+        long long q0 = (long long)floor((note->startSec - originTime) * pixelsPerSec) - scrollRows;
         long long q1 = (long long)floor(endPos) - scrollRows;
         int r0 = q0 < 0 ? 0 : (q0 > height ? height : (int)q0);
         int r1 = q1 > height ? height : (int)q1;
@@ -210,6 +280,10 @@ static void drawKeyColumn(const KeyTrack *key, int x, int width, int height,
         }
         int r1Clip = r1 < rowHi ? r1 : rowHi;
         uint32_t edgeColor = (color >> 1) & 0x7F7F7Fu;
+        /* Every note has a dark first row, except a tiny one standing free, which would vanish. Where tiny notes touch, the
+         * outlines stay: they are all that tells the notes apart, and dense passages turn darker the denser they get. */
+        int outlined = (r1 - r0 > 2 || nextRow <= r1);
+        nextRow = q0;
 
         for (int r = skipFind(skip, r0); r < r1Clip; r = skipFind(skip, r + 1)) {
             int ringRow = ringOffset + r;
@@ -217,7 +291,7 @@ static void drawKeyColumn(const KeyTrack *key, int x, int width, int height,
                 ringRow -= height;
             }
             uint32_t *dst = layer + (size_t)ringRow * canvas.width + x;
-            uint32_t fill = 0xFF000000u | ((r == r0 && r1 - r0 > 2) ? edgeColor : color);
+            uint32_t fill = 0xFF000000u | ((r == r0 && outlined) ? edgeColor : color);
             for (int col = 0; col < width; col++) {
                 dst[col] = fill;
             }
@@ -232,8 +306,8 @@ static void drawKeyColumn(const KeyTrack *key, int x, int width, int height,
 }
 
 /* Color of a piano key if a note is active now; very short notes flash for 40 ms. */
-static uint32_t getPressedKeyColor(const KeyTrack *key, double timeSec, int byTrack) {
-    uint32_t i = findKeyStartIndex(key, (float)timeSec + 1e-6f);
+static uint32_t getPressedKeyColor(NoteCursor *cursor, const KeyTrack *key, double timeSec, int byTrack) {
+    uint32_t i = findKeyStartIndex(cursor, key, (float)timeSec + 1e-6f);
     while (i > 0) {
         uint32_t blk = (i - 1) / KEY_BLOCK_SIZE;
         if (key->prefixMaxEnd[blk] <= timeSec - 0.04) {
@@ -243,46 +317,54 @@ static uint32_t getPressedKeyColor(const KeyTrack *key, double timeSec, int byTr
             i -= KEY_BLOCK_SIZE;
             continue;
         }
-        const Note *note = keyNoteAt(key, --i);
-        if (noteEndSec(note) > timeSec || note->start.sec > timeSec - 0.04) {
+        const Note *note = noteCursorAt(cursor, key, --i);
+        if (noteEndSec(note) > timeSec || note->startSec > timeSec - 0.04) {
             return 0x1000000u | NOTE_PALETTE[byTrack ? noteTrack(note) : noteChannel(note)];
         }
     }
     return 0;
 }
 
+static void drawLane(int workerId, int key) {
+    for (int strip = 0; strip < cpuDrawPool.numStrips; strip++) {
+        drawKeyColumn(
+            &drawNoteCursors[key][cpuDrawPool.stripLo[strip] == 0],
+            &currentRenderSong->keys[key],
+            keyLayout.x[key], keyLayout.w[key],
+            cpuDrawPool.height,
+            cpuDrawPool.stripLo[strip],
+            cpuDrawPool.stripHi[strip],
+            cpuDrawPool.originTime,
+            cpuDrawPool.scrollRows,
+            cpuDrawPool.pixelsPerSec,
+            cpuDrawPool.byTrack,
+            cpuDrawPool.skip[workerId],
+            cpuDrawPool.layer,
+            cpuDrawPool.ringOffset
+        );
+    }
+    cpuDrawPool.activeKeys[key] = getPressedKeyColor(
+        &drawNoteCursors[key][1],
+        &currentRenderSong->keys[key],
+        cpuDrawPool.viewTime,
+        cpuDrawPool.byTrack
+    );
+}
+
 static void drawWorkerColumns(int workerId) {
     for (;;) {
-        int key = SDL_AtomicAdd(&cpuDrawPool.nextKey, 1);
-        if (key >= 128) {
+        int group = SDL_AtomicAdd(&cpuDrawPool.nextGroup, 1);
+        if (group >= KEY_GROUPS) {
             break;
         }
-        int x = key * canvas.width / 128;
-        int w = (key + 1) * canvas.width / 128 - x;
-        if (w < 1) {
-            w = 1;
+        int end = keyGroupStart(group + 1);
+        for (int black = 0; black < 2; black++) { /* black lanes lie on top */
+            for (int key = keyGroupStart(group); key < end; key++) {
+                if (isBlackKey(key) == black) {
+                    drawLane(workerId, key);
+                }
+            }
         }
-        for (int strip = 0; strip < cpuDrawPool.numStrips; strip++) {
-            drawKeyColumn(
-                &currentRenderSong->keys[key],
-                x, w,
-                cpuDrawPool.height,
-                cpuDrawPool.stripLo[strip],
-                cpuDrawPool.stripHi[strip],
-                cpuDrawPool.originTime,
-                cpuDrawPool.scrollRows,
-                cpuDrawPool.pixelsPerSec,
-                cpuDrawPool.byTrack,
-                cpuDrawPool.skip[workerId],
-                cpuDrawPool.layer,
-                cpuDrawPool.ringOffset
-            );
-        }
-        cpuDrawPool.activeKeys[key] = getPressedKeyColor(
-            &currentRenderSong->keys[key],
-            cpuDrawPool.viewTime,
-            cpuDrawPool.byTrack
-        );
     }
 }
 
@@ -326,14 +408,14 @@ static void paintLayerBackground(uint32_t *layer, int height, int ringOffset, in
             dst[x] = 0xFF0B0D12u;
         }
         for (int k = 0; k < 128; k += 12) {
-            dst[k * canvas.width / 128] = 0xFF1C2030u;
+            dst[keyLayout.x[k]] = 0xFF1C2030u;
         }
     }
 }
 
 static void runColumnWorkers(int numStrips) {
     cpuDrawPool.numStrips = numStrips;
-    SDL_AtomicSet(&cpuDrawPool.nextKey, 0);
+    SDL_AtomicSet(&cpuDrawPool.nextGroup, 0);
     for (int i = 1; i < cpuDrawPool.numThreads; i++) {
         SDL_SemPost(cpuDrawPool.go[i]);
     }

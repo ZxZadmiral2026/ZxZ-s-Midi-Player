@@ -1,4 +1,7 @@
-/* midi_load.h - Standard MIDI File parser and background loader thread. */
+/* midi_load.h - Standard MIDI File parser and background loader thread.
+ *
+ * Single pass over the file through a small window. Notes are encoded (notes.h) into one run per track and key as soon as they
+ * end, then each key's runs are merged into its final stream. Peak memory is about the size of the compressed notes. */
 #ifndef APLUS_MIDI_LOAD_H
 #define APLUS_MIDI_LOAD_H
 
@@ -6,6 +9,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "song.h"
 #include "events.h"
 
@@ -54,18 +60,6 @@ static uint32_t readBigEndian(const uint8_t *bytes, int count) {
     return value;
 }
 
-static uint32_t readMidiVlq(const uint8_t **ptr, const uint8_t *end) {
-    uint32_t value = 0;
-    for (int i = 0; i < 4 && *ptr < end; i++) {
-        uint8_t byte = *(*ptr)++;
-        value = (value << 7) | (byte & 127u);
-        if (!(byte & 128u)) {
-            break;
-        }
-    }
-    return value;
-}
-
 static int readAllBytes(SDL_RWops *file, uint8_t *dst, size_t count) {
     const size_t maxChunk = 1u << 25;
     while (count > 0) {
@@ -80,7 +74,69 @@ static int readAllBytes(SDL_RWops *file, uint8_t *dst, size_t count) {
     return count == 0;
 }
 
-/* FIFO queue of open note indices waiting for their matching note-off. */
+/* Sliding window over a track chunk, so a track is never in memory as a whole. */
+#define TRACK_WINDOW_BYTES (256u << 10)
+#define TRACK_WINDOW_MIN   32 /* enough for any event without its meta / sysex payload */
+
+typedef struct {
+    SDL_RWops *file;
+    uint8_t *buffer;
+    const uint8_t *ptr;
+    const uint8_t *end;
+    size_t unread; /* bytes of the track after `end` */
+    int failed;
+} TrackReader;
+
+static void trackReaderRefill(TrackReader *reader) {
+    size_t kept = (size_t)(reader->end - reader->ptr);
+    memmove(reader->buffer, reader->ptr, kept);
+    size_t want = TRACK_WINDOW_BYTES - kept;
+    if (want > reader->unread) {
+        want = reader->unread;
+    }
+    if (!readAllBytes(reader->file, reader->buffer + kept, want)) {
+        reader->failed = 1;
+        reader->unread = want = 0;
+    }
+    reader->unread -= want;
+    reader->ptr = reader->buffer;
+    reader->end = reader->buffer + kept + want;
+}
+
+static inline void trackReaderEnsure(TrackReader *reader) {
+    if (reader->end - reader->ptr < TRACK_WINDOW_MIN && reader->unread > 0) {
+        trackReaderRefill(reader);
+    }
+}
+
+static inline size_t trackReaderLeft(const TrackReader *reader) {
+    return (size_t)(reader->end - reader->ptr) + reader->unread;
+}
+
+static void trackReaderSkip(TrackReader *reader, size_t count) {
+    while (count > (size_t)(reader->end - reader->ptr) && !reader->failed) {
+        count -= (size_t)(reader->end - reader->ptr);
+        reader->ptr = reader->end;
+        trackReaderRefill(reader);
+    }
+    if (!reader->failed) {
+        reader->ptr += count;
+    }
+}
+
+static inline uint32_t readMidiVlq(TrackReader *reader) {
+    uint32_t value = 0;
+    for (int i = 0; i < 4 && reader->ptr < reader->end; i++) {
+        uint8_t byte = *reader->ptr++;
+        value = (value << 7) | (byte & 127u);
+        if (!(byte & 128u)) {
+            break;
+        }
+    }
+    return value;
+}
+
+/* FIFO queue of open notes (sequence numbers within the key's current track) waiting for their matching note-off. */
 typedef struct {
     uint32_t *indices;
     uint32_t head;
@@ -107,15 +163,116 @@ static int openNoteQueuePush(OpenNoteQueue *queue, uint32_t noteIndex) {
     return 1;
 }
 
-static void closeOldestNote(KeyTrack *key, OpenNoteQueue *queue, uint32_t endTick) {
-    if (queue->len == 0) {
-        return;
+/* One track's notes on one key, ascending in time. */
+typedef struct {
+    uint64_t offset;
+    uint32_t count;
+} NoteRun;
+
+/* A note is encoded as soon as it and every earlier one on its key have ended; until then it waits here. */
+typedef struct {
+    uint32_t tick;
+    uint32_t meta; /* duration | velocity << 17 | channel << 24 | PENDING_OPEN */
+} PendingNote;
+
+#define PENDING_OPEN (1u << 28) /* the track number is the same for all waiting notes, so its bits are free */
+
+typedef struct {
+    NoteStream stream;
+    NoteCodec codec;
+    PendingNote *pending; /* ring buffer */
+    uint32_t pendingHead;
+    uint32_t pendingLen;
+    uint32_t pendingCap;
+    uint32_t firstSeq;    /* sequence number of pending[pendingHead] */
+    NoteRun *runs;
+    uint32_t numRuns;
+    uint32_t runCap;
+    uint32_t runCount;    /* notes encoded in the current run */
+} KeyLoader;
+
+static int keyLoaderPush(KeyLoader *loader, uint32_t tick, uint32_t meta) {
+    if (loader->pendingLen == loader->pendingCap) {
+        uint32_t newCap = loader->pendingCap ? loader->pendingCap * 2 : 16;
+        PendingNote *grown = malloc(sizeof *grown * (size_t)newCap);
+        if (!grown) {
+            return 0;
+        }
+        for (uint32_t i = 0; i < loader->pendingLen; i++) {
+            grown[i] = loader->pending[(loader->pendingHead + i) & (loader->pendingCap - 1)];
+        }
+        free(loader->pending);
+        loader->pending = grown;
+        loader->pendingCap = newCap;
+        loader->pendingHead = 0;
     }
-    Note *note = keyNoteAt(key, queue->indices[queue->head]);
+    loader->pending[(loader->pendingHead + loader->pendingLen++) & (loader->pendingCap - 1)] = (PendingNote){ tick, meta };
+    return 1;
+}
+
+static int keyLoaderDrain(KeyLoader *loader, NotePool *pool, uint32_t trackAttr) {
+    while (loader->pendingLen > 0) {
+        const PendingNote *note = &loader->pending[loader->pendingHead];
+        if (note->meta & PENDING_OPEN) {
+            break;
+        }
+        if (loader->runCount == 0) {
+            if (loader->numRuns == loader->runCap) {
+                uint32_t newCap = loader->runCap ? loader->runCap * 2 : 8;
+                NoteRun *grown = realloc(loader->runs, newCap * sizeof *grown);
+                if (!grown) {
+                    return 0;
+                }
+                loader->runs = grown;
+                loader->runCap = newCap;
+            }
+            if (!noteStreamReserve(&loader->stream, pool)) {
+                return 0;
+            }
+            loader->runs[loader->numRuns].offset = noteStreamTell(&loader->stream);
+            noteCodecReset(&loader->codec, 0);
+        }
+        if (!noteEncode(&loader->codec, &loader->stream, pool, note->tick,
+                        note->meta & NOTE_DURATION_MAX, (note->meta & NOTE_ATTR_MASK) | trackAttr)) {
+            return 0;
+        }
+        loader->runCount++;
+        loader->pendingHead = (loader->pendingHead + 1) & (loader->pendingCap - 1);
+        loader->pendingLen--;
+        loader->firstSeq++;
+    }
+    return 1;
+}
+
+static int closeOldestNote(KeyLoader *loader, NotePool *pool, OpenNoteQueue *queue, uint32_t endTick, uint32_t trackAttr) {
+    if (queue->len == 0) {
+        return 1;
+    }
+    uint32_t place = queue->indices[queue->head] - loader->firstSeq;
     queue->head = (queue->head + 1) & (queue->cap - 1);
     queue->len--;
-    uint32_t duration = endTick - note->start.tick;
-    note->meta |= duration < NOTE_DURATION_MAX ? duration : NOTE_DURATION_MAX;
+    PendingNote *note = &loader->pending[(loader->pendingHead + place) & (loader->pendingCap - 1)];
+    uint32_t duration = endTick - note->tick;
+    note->meta = (note->meta & ~PENDING_OPEN) | (duration < NOTE_DURATION_MAX ? duration : NOTE_DURATION_MAX);
+    return place > 0 || keyLoaderDrain(loader, pool, trackAttr);
+}
+
+static int keyLoaderEndTrack(KeyLoader *loader, NotePool *pool) {
+    if (loader->runCount > 0) {
+        if (!noteEncodeFlush(&loader->codec, &loader->stream, pool)) {
+            return 0;
+        }
+        loader->runs[loader->numRuns++].count = loader->runCount;
+        loader->runCount = 0;
+    }
+    return 1;
+}
+
+static void keyLoaderFree(KeyLoader *loader, NotePool *pool) {
+    noteStreamFree(&loader->stream, pool);
+    free(loader->pending);
+    free(loader->runs);
+    memset(loader, 0, sizeof *loader);
 }
 
 static int compareTempoChange(const void *a, const void *b) {
@@ -130,77 +287,14 @@ static int compareTempoChange(const void *a, const void *b) {
     return 0;
 }
 
-/* Stable LSD radix sort of a key's notes by start tick. */
-static int sortKeyNotes(KeyTrack *key) {
-    uint32_t count = key->len;
-    uint32_t prevTick = 0;
-    uint32_t i;
-    for (i = 0; i < count && keyNoteAt(key, i)->start.tick >= prevTick; i++) {
-        prevTick = keyNoteAt(key, i)->start.tick;
-    }
-    if (i >= count) {
-        return 1; /* already sorted */
-    }
-
-    Note *scratch = malloc(sizeof(Note) * (size_t)count);
-    if (!scratch) {
+static int appendNoteOn(Song *song, KeyLoader *loader, OpenNoteQueue *queue, int keyIndex, int channel,
+                        int velocity, uint32_t tick) {
+    if (!openNoteQueuePush(queue, loader->firstSeq + loader->pendingLen) ||
+        !keyLoaderPush(loader, tick, ((uint32_t)velocity << 17) | ((uint32_t)channel << 24) | PENDING_OPEN)) {
         return 0;
     }
-
-    for (int shift = 0; shift < 32; shift += 8) {
-        size_t counts[256] = {0};
-        for (i = 0; i < count; i++) {
-            counts[(keyNoteAt(key, i)->start.tick >> shift) & 255]++;
-        }
-        if (counts[(keyNoteAt(key, 0)->start.tick >> shift) & 255] == count) {
-            continue;
-        }
-        size_t pos = 0;
-        for (int b = 0; b < 256; b++) {
-            size_t c = counts[b];
-            counts[b] = pos;
-            pos += c;
-        }
-        for (i = 0; i < count; i++) {
-            Note note = *keyNoteAt(key, i);
-            scratch[counts[(note.start.tick >> shift) & 255]++] = note;
-        }
-        for (i = 0; i < count; i += KEY_CHUNK_SIZE) {
-            size_t batch = (count - i < KEY_CHUNK_SIZE) ? (count - i) : KEY_CHUNK_SIZE;
-            memcpy(key->chunks[i / KEY_CHUNK_SIZE], scratch + i, sizeof(Note) * batch);
-        }
-    }
-
-    free(scratch);
-    return 1;
-}
-
-static int appendNoteOn(Song *song, OpenNoteQueue *queue, int keyIndex, int channel,
-                        int velocity, int trackIndex, uint32_t tick) {
-    KeyTrack *key = &song->keys[keyIndex];
-    if (key->len == key->numChunks * KEY_CHUNK_SIZE) {
-        if (key->numChunks == key->chunkCap) {
-            uint32_t newCap = key->chunkCap ? key->chunkCap * 2 : 16;
-            Note **grown = realloc(key->chunks, newCap * sizeof *grown);
-            if (!grown) {
-                return 0;
-            }
-            key->chunks = grown;
-            key->chunkCap = newCap;
-        }
-        key->chunks[key->numChunks] = malloc(sizeof(Note) * KEY_CHUNK_SIZE);
-        if (!key->chunks[key->numChunks]) {
-            return 0;
-        }
-        key->numChunks++;
-    }
-    if (!openNoteQueuePush(queue, key->len)) {
-        return 0;
-    }
-    uint32_t meta = ((uint32_t)velocity << 17)
-                  | ((uint32_t)channel << 24)
-                  | ((uint32_t)(trackIndex & 15) << 28);
-    *keyNoteAt(key, key->len++) = (Note){ .start = { .tick = tick }, .meta = meta };
+    song->keys[keyIndex].len++;
+    song->velocityHist[velocity]++;
     song->totalNotes++;
     return 1;
 }
@@ -210,6 +304,8 @@ typedef struct {
     size_t numTempos;
     size_t tempoCap;
     OpenNoteQueue (*openNotes)[128];
+    KeyLoader *keys; /* 128 */
+    NotePool pool;
     EventWriter currentTrackEvents;
     EventWriter *trackEventStreams;
     size_t numTrackStreams;
@@ -263,45 +359,49 @@ static int recordTempoMetaEvent(MidiParseState *state, uint32_t tick, const uint
     return 1;
 }
 
-static int parseMidiTrackBuffer(Song *song, MidiParseState *state, const uint8_t *buf, size_t len,
-                                Sint64 trackOffset, Sint64 fileSize, int trackIndex) {
-    const uint8_t *ptr = buf;
-    const uint8_t *end = buf + len;
+static int parseMidiTrack(Song *song, MidiParseState *state, TrackReader *reader,
+                          Sint64 trackEnd, Sint64 fileSize, int trackIndex) {
+    const uint32_t trackAttr = (uint32_t)(trackIndex & 15) << 28;
     uint32_t tick = 0;
     uint32_t eventCounter = 0;
     uint8_t runningStatus = 0;
 
-    while (ptr < end) {
-        if (!(++eventCounter & 0xFFFFFu)) {
-            SDL_AtomicSet(&loadPercent, (int)(80.0 * (double)(trackOffset + (ptr - buf)) / (double)fileSize));
+    for (;;) {
+        trackReaderEnsure(reader);
+        if (reader->ptr >= reader->end) {
+            break;
         }
-        tick += readMidiVlq(&ptr, end);
-        if (ptr >= end) {
+        if (!(++eventCounter & 0xFFFFFu)) {
+            SDL_AtomicSet(&loadPercent, (int)(80.0 * (double)(trackEnd - (Sint64)trackReaderLeft(reader)) / (double)fileSize));
+        }
+        tick += readMidiVlq(reader);
+        if (reader->ptr >= reader->end) {
             break;
         }
 
-        uint8_t status = *ptr;
+        uint8_t status = *reader->ptr;
         if (status & 128u) {
-            ptr++;
+            reader->ptr++;
         } else {
             status = runningStatus;
         }
 
         if (status == 0xFF) {
-            if (ptr >= end) {
+            if (reader->ptr >= reader->end) {
                 break;
             }
-            uint8_t metaType = *ptr++;
-            uint32_t metaLen = readMidiVlq(&ptr, end);
-            if (metaLen > (uint32_t)(end - ptr)) {
+            uint8_t metaType = *reader->ptr++;
+            uint32_t metaLen = readMidiVlq(reader);
+            trackReaderEnsure(reader);
+            if (metaLen > trackReaderLeft(reader)) {
                 break;
             }
             if (metaType == 0x51 && metaLen == 3) {
-                if (!recordTempoMetaEvent(state, tick, ptr)) {
+                if (!recordTempoMetaEvent(state, tick, reader->ptr)) {
                     return 0;
                 }
             }
-            ptr += metaLen;
+            trackReaderSkip(reader, metaLen);
             if (metaType == 0x2F) {
                 break;
             }
@@ -309,14 +409,15 @@ static int parseMidiTrackBuffer(Song *song, MidiParseState *state, const uint8_t
         }
 
         if (status == 0xF0 || status == 0xF7) {
-            uint32_t sysexLen = readMidiVlq(&ptr, end);
-            if (sysexLen > (uint32_t)(end - ptr)) {
+            uint32_t sysexLen = readMidiVlq(reader);
+            trackReaderEnsure(reader);
+            if (sysexLen > trackReaderLeft(reader)) {
                 break;
             }
-            if (status == 0xF0 && isGmResetSysex(ptr, sysexLen)) {
+            if (status == 0xF0 && isGmResetSysex(reader->ptr, sysexLen)) {
                 eventWriterAdd(&state->currentTrackEvents, tick, MIDI_EV_SYS_RESET, 0, 0, 0);
             }
-            ptr += sysexLen;
+            trackReaderSkip(reader, sysexLen);
             continue;
         }
 
@@ -328,12 +429,12 @@ static int parseMidiTrackBuffer(Song *song, MidiParseState *state, const uint8_t
         int kind = status & 0xF0;
         int channel = status & 15;
         int dataLen = (kind == 0xC0 || kind == 0xD0) ? 1 : 2;
-        if (end - ptr < dataLen) {
+        if (reader->end - reader->ptr < dataLen) {
             break;
         }
-        int d1 = ptr[0] & 127;
-        int d2 = (dataLen == 2) ? (ptr[1] & 127) : 0;
-        ptr += dataLen;
+        int d1 = reader->ptr[0] & 127;
+        int d2 = (dataLen == 2) ? (reader->ptr[1] & 127) : 0;
+        reader->ptr += dataLen;
 
         if (kind == 0xB0 && isSupportedCC(d1)) {
             eventWriterAdd(&state->currentTrackEvents, tick, MIDI_EV_CC, channel, d1, d2);
@@ -344,19 +445,29 @@ static int parseMidiTrackBuffer(Song *song, MidiParseState *state, const uint8_t
         }
 
         if (kind == 0x90 && d2 > 0) {
-            if (!appendNoteOn(song, &state->openNotes[channel][d1], d1, channel, d2, trackIndex, tick)) {
+            if (!appendNoteOn(song, &state->keys[d1], &state->openNotes[channel][d1], d1, channel, d2, tick)) {
                 return 0;
             }
         } else if (kind == 0x80 || kind == 0x90) {
-            closeOldestNote(&song->keys[d1], &state->openNotes[channel][d1], tick);
+            if (!closeOldestNote(&state->keys[d1], &state->pool, &state->openNotes[channel][d1], tick, trackAttr)) {
+                return 0;
+            }
         }
     }
 
     for (int ch = 0; ch < 16; ch++) {
         for (int key = 0; key < 128; key++) {
             while (state->openNotes[ch][key].len > 0) {
-                closeOldestNote(&song->keys[key], &state->openNotes[ch][key], tick);
+                if (!closeOldestNote(&state->keys[key], &state->pool, &state->openNotes[ch][key], tick, trackAttr)) {
+                    return 0;
+                }
             }
+        }
+    }
+
+    for (int key = 0; key < 128; key++) {
+        if (!keyLoaderEndTrack(&state->keys[key], &state->pool)) {
+            return 0;
         }
     }
 
@@ -416,77 +527,187 @@ static TempoSegment *buildTempoMap(TempoChange *tempos, size_t numTempos, int di
     return segments;
 }
 
-static int finalizeKeyNotes(Song *song, const TempoSegment *segments, int numSegments) {
-    for (int keyIdx = 0; keyIdx < 128; keyIdx++) {
-        KeyTrack *key = &song->keys[keyIdx];
-        SDL_AtomicSet(&loadPercent, 80 + keyIdx * 20 / 128);
-        if (key->len == 0) {
-            continue;
-        }
-        uint32_t numBlocks = (key->len + KEY_BLOCK_SIZE - 1) / KEY_BLOCK_SIZE;
-        if (!sortKeyNotes(key)) {
-            return 0;
-        }
-        key->blockMaxEnd = calloc(numBlocks, sizeof(float));
-        key->prefixMaxEnd = malloc(numBlocks * sizeof(float));
-        if (!key->blockMaxEnd || !key->prefixMaxEnd) {
-            return 0;
-        }
+/* Notes started per 10 ms; bucket i + 1 counts those in [i, i + 1) so that the running sum reads "before". */
+typedef struct {
+    uint64_t *counts;
+    uint32_t cap;
+} NoteHistogram;
 
-        float runningMax = 0.0f;
-        for (uint32_t i = 0; i < key->len; i++) {
-            Note *note = keyNoteAt(key, i);
-            uint32_t tick = note->start.tick;
-            uint32_t durTicks = note->meta & NOTE_DURATION_MAX;
-            int vel = noteVelocity(note);
-            song->velocityHist[vel]++;
-
-            double startSec = tempoTicksToSec(segments, numSegments, tick);
-            double durMs = (tempoTicksToSec(segments, numSegments, tick + durTicks) - startSec) * 1000.0;
-            uint32_t quantizedMs = (durMs >= NOTE_DURATION_MAX) ? NOTE_DURATION_MAX : (uint32_t)(durMs + 0.5);
-            if (quantizedMs == 0 && durTicks > 0) {
-                quantizedMs = 1;
-            }
-
-            note->start.sec = (float)startSec;
-            note->meta = (note->meta & 0xFF000000u) | ((uint32_t)vel << 17) | quantizedMs;
-
-            float endSec = noteEndSec(note);
-            if (endSec > runningMax) {
-                runningMax = endSec;
-            }
-            uint32_t blk = i / KEY_BLOCK_SIZE;
-            if (endSec > key->blockMaxEnd[blk]) {
-                key->blockMaxEnd[blk] = endSec;
-            }
-            key->prefixMaxEnd[blk] = runningMax;
-        }
-        if (runningMax > song->lengthSec) {
-            song->lengthSec = runningMax;
-        }
+static int noteHistogramReach(NoteHistogram *hist, uint32_t size) {
+    if (size <= hist->cap) {
+        return 1;
     }
+    uint32_t newCap = size + size / 2 + 1024;
+    uint64_t *grown = realloc(hist->counts, newCap * sizeof *grown);
+    if (!grown) {
+        return 0;
+    }
+    memset(grown + hist->cap, 0, (newCap - hist->cap) * sizeof *grown);
+    hist->counts = grown;
+    hist->cap = newCap;
     return 1;
 }
 
-static int buildCumulativeNoteCounts(Song *song) {
-    song->numCumBuckets = (int)(song->lengthSec * 100.0f) + 2;
-    song->cumNotes = calloc((size_t)song->numCumBuckets, sizeof *song->cumNotes);
-    if (!song->cumNotes) {
-        return 0;
+/* Merge input: the next note of one track's run. */
+typedef struct {
+    NoteDecoder dec;
+    uint32_t left;
+} NoteRunSource;
+
+static inline int noteRunLess(const NoteRunSource *sources, uint32_t a, uint32_t b) {
+    uint32_t ta = sources[a].dec.codec.tick;
+    uint32_t tb = sources[b].dec.codec.tick;
+    return ta != tb ? ta < tb : a < b; /* equal ticks keep file order */
+}
+
+static void noteRunSiftDown(const NoteRunSource *sources, uint32_t *heap, uint32_t size, uint32_t i) {
+    uint32_t item = heap[i];
+    for (;;) {
+        uint32_t child = 2 * i + 1;
+        if (child >= size) {
+            break;
+        }
+        if (child + 1 < size && noteRunLess(sources, heap[child + 1], heap[child])) {
+            child++;
+        }
+        if (!noteRunLess(sources, heap[child], item)) {
+            break;
+        }
+        heap[i] = heap[child];
+        i = child;
     }
-    for (int keyIdx = 0; keyIdx < 128; keyIdx++) {
-        const KeyTrack *key = &song->keys[keyIdx];
-        for (uint32_t i = 0; i < key->len; i++) {
-            int bucket = (int)(keyNoteAt(key, i)->start.sec * 100.0f) + 1;
-            if (bucket >= song->numCumBuckets) {
-                bucket = song->numCumBuckets - 1;
+    heap[i] = item;
+}
+
+/* Merges the key's runs into its final, block-structured stream. */
+static int finalizeKeyNotes(Song *song, KeyTrack *key, KeyLoader *loader, NotePool *pool, NoteHistogram *hist) {
+    uint32_t numBlocks = keyBlockCount(key);
+    key->blocks = malloc(numBlocks * sizeof *key->blocks);
+    key->blockMaxEnd = malloc(numBlocks * sizeof(float));
+    key->prefixMaxEnd = malloc(numBlocks * sizeof(float));
+    NoteRunSource *sources = malloc(loader->numRuns * sizeof *sources);
+    uint32_t *heap = malloc(loader->numRuns * sizeof *heap);
+    int ok = 0;
+    if (!key->blocks || !key->blockMaxEnd || !key->prefixMaxEnd || !sources || !heap) {
+        goto done;
+    }
+
+    uint32_t heapSize = loader->numRuns;
+    for (uint32_t r = 0; r < heapSize; r++) {
+        noteDecoderInit(&sources[r].dec, &loader->stream, loader->runs[r].offset, 0);
+        sources[r].left = loader->runs[r].count;
+        noteDecode(&sources[r].dec);
+        heap[r] = r;
+    }
+    for (uint32_t i = heapSize / 2; i-- > 0;) {
+        noteRunSiftDown(sources, heap, heapSize, i);
+    }
+
+    NoteCodec codec;
+    float blockMax = 0.0f;
+    float runningMax = 0.0f;
+    int segIdx = 0;
+    for (uint32_t i = 0; i < key->len; i++) {
+        NoteRunSource *src = &sources[heap[0]];
+        const NoteCodec *in = &src->dec.codec;
+        Note note = noteFromTicks(song->segments, song->numSegments, &segIdx, in->tick, in->duration, in->attr);
+
+        uint32_t blk = i / KEY_BLOCK_SIZE;
+        if (i % KEY_BLOCK_SIZE == 0) {
+            if ((i > 0 && !noteEncodeFlush(&codec, &key->stream, pool)) || !noteStreamReserve(&key->stream, pool)) {
+                goto done;
             }
-            song->cumNotes[bucket]++;
+            key->blocks[blk] = (NoteBlock){ noteStreamTell(&key->stream), in->tick, note.startSec };
+            noteCodecReset(&codec, in->tick);
+            blockMax = 0.0f;
+        }
+        if (!noteEncode(&codec, &key->stream, pool, in->tick, in->duration, in->attr)) {
+            goto done;
+        }
+
+        float endSec = noteEndSec(&note);
+        if (endSec > blockMax) {
+            blockMax = endSec;
+        }
+        if (endSec > runningMax) {
+            runningMax = endSec;
+        }
+        key->blockMaxEnd[blk] = blockMax;
+        key->prefixMaxEnd[blk] = runningMax;
+
+        uint32_t bucket = (uint32_t)(int)(note.startSec * 100.0f) + 1;
+        if (bucket >= hist->cap && !noteHistogramReach(hist, bucket + 1)) {
+            goto done;
+        }
+        hist->counts[bucket]++;
+
+        if (--src->left > 0) {
+            noteDecode(&src->dec);
+        } else {
+            heap[0] = heap[--heapSize];
+        }
+        if (heapSize > 1) {
+            noteRunSiftDown(sources, heap, heapSize, 0);
         }
     }
-    for (int i = 1; i < song->numCumBuckets; i++) {
-        song->cumNotes[i] += song->cumNotes[i - 1];
+    if (!noteEncodeFlush(&codec, &key->stream, pool)) {
+        goto done;
     }
+    if (runningMax > song->lengthSec) {
+        song->lengthSec = runningMax;
+    }
+    ok = 1;
+done:
+    free(sources);
+    free(heap);
+    return ok;
+}
+
+/* Gives back what the last chunk does not use. The decoder never reads past the last code. */
+static void keyTrackTrim(KeyTrack *key) {
+    NoteStream *stream = &key->stream;
+    uint8_t *shrunk = realloc(stream->chunks[stream->numChunks - 1], stream->used);
+    if (shrunk) {
+        stream->chunks[stream->numChunks - 1] = shrunk;
+    }
+}
+
+static int finalizeNotes(Song *song, MidiParseState *state) {
+    static uint32_t nextSerial = 0; /* only one loader runs at a time */
+    NoteHistogram hist = {0};
+    for (int k = 0; k < 128; k++) {
+        KeyTrack *key = &song->keys[k];
+        KeyLoader *loader = &state->keys[k];
+        SDL_AtomicSet(&loadPercent, 80 + k * 20 / 128);
+        if (key->len > 0) {
+            if (++nextSerial == 0) {
+                nextSerial = 1;
+            }
+            key->serial = nextSerial;
+            key->segments = song->segments;
+            key->numSegments = song->numSegments;
+            if (!finalizeKeyNotes(song, key, loader, &state->pool, &hist)) {
+                free(hist.counts);
+                return 0;
+            }
+            keyTrackTrim(key);
+        }
+        keyLoaderFree(loader, &state->pool); /* its chunks take the next key's output */
+    }
+
+    song->numCumBuckets = (int)(song->lengthSec * 100.0f) + 2;
+    if (!noteHistogramReach(&hist, (uint32_t)song->numCumBuckets)) {
+        free(hist.counts);
+        return 0;
+    }
+    for (uint32_t i = (uint32_t)song->numCumBuckets; i < hist.cap; i++) {
+        hist.counts[song->numCumBuckets - 1] += hist.counts[i];
+    }
+    for (int i = 1; i < song->numCumBuckets; i++) {
+        hist.counts[i] += hist.counts[i - 1];
+    }
+    uint64_t *shrunk = realloc(hist.counts, (size_t)song->numCumBuckets * sizeof *shrunk);
+    song->cumNotes = shrunk ? shrunk : hist.counts;
     return 1;
 }
 
@@ -500,12 +721,12 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
 
     MidiParseState state = {0};
     state.openNotes = calloc(16, sizeof *state.openNotes);
-    uint8_t *trackBuf = NULL;
-    TempoSegment *segments = NULL;
+    state.keys = calloc(128, sizeof *state.keys);
+    TrackReader reader = { .file = file, .buffer = malloc(TRACK_WINDOW_BYTES) };
     int ok = 0;
     int trackIndex = 0;
 
-    if (!state.openNotes) {
+    if (!state.openNotes || !state.keys || !reader.buffer) {
         goto outOfMemory;
     }
 
@@ -520,23 +741,19 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
         if ((Sint64)chunkLen > fileSize - pos) {
             chunkLen = (size_t)(fileSize - pos);
         }
-        Sint64 trackOffset = pos;
         pos += (Sint64)chunkLen;
 
         if (!isTrack || chunkLen == 0) {
             continue;
         }
-        free(trackBuf);
-        trackBuf = malloc(chunkLen);
-        if (!trackBuf) {
+        reader.ptr = reader.end = reader.buffer;
+        reader.unread = chunkLen;
+        if (!parseMidiTrack(song, &state, &reader, pos, fileSize, trackIndex)) {
             goto outOfMemory;
         }
-        if (!readAllBytes(file, trackBuf, chunkLen)) {
+        if (reader.failed) {
             strcpy(loadError, "Could not read file");
             goto cleanup;
-        }
-        if (!parseMidiTrackBuffer(song, &state, trackBuf, chunkLen, trackOffset, fileSize, trackIndex)) {
-            goto outOfMemory;
         }
         trackIndex++;
     }
@@ -547,27 +764,24 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
         goto cleanup;
     }
 
-    int numSegments = 0;
-    segments = buildTempoMap(state.tempos, state.numTempos, division, &numSegments);
-    if (!segments) {
+    /* parsing is over: nothing but the encoded notes has to stay around for the merge */
+    free(reader.buffer);
+    reader.buffer = NULL;
+    for (int i = 0; i < 16 * 128; i++) {
+        free(((OpenNoteQueue *)state.openNotes)[i].indices);
+    }
+    free(state.openNotes);
+    state.openNotes = NULL;
+
+    song->segments = buildTempoMap(state.tempos, state.numTempos, division, &song->numSegments);
+    if (!song->segments) {
         goto outOfMemory;
     }
-    if (!eventStreamsFinalize(song, state.trackEventStreams, state.numTrackStreams, segments, numSegments)) {
-        free(segments);
-        goto outOfMemory;
-    }
+    int streamsOk = eventStreamsFinalize(song, state.trackEventStreams, state.numTrackStreams, song->segments, song->numSegments);
     free(state.trackEventStreams);
     state.trackEventStreams = NULL;
     state.numTrackStreams = 0;
-
-    if (!finalizeKeyNotes(song, segments, numSegments)) {
-        free(segments);
-        goto outOfMemory;
-    }
-    song->segments = segments;
-    song->numSegments = numSegments;
-
-    if (!buildCumulativeNoteCounts(song)) {
+    if (!streamsOk || !finalizeNotes(song, &state)) {
         goto outOfMemory;
     }
     ok = 1;
@@ -576,7 +790,7 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
 outOfMemory:
     strcpy(loadError, "Out of memory");
 cleanup:
-    free(trackBuf);
+    free(reader.buffer);
     eventWriterFree(&state.currentTrackEvents);
     for (size_t i = 0; i < state.numTrackStreams; i++) {
         free(state.trackEventStreams[i].bytes);
@@ -590,6 +804,16 @@ cleanup:
         }
         free(state.openNotes);
     }
+    if (state.keys) {
+        for (int k = 0; k < 128; k++) {
+            keyLoaderFree(&state.keys[k], NULL);
+        }
+        free(state.keys);
+    }
+    notePoolFree(&state.pool);
+#if defined(__GLIBC__)
+    malloc_trim(0); /* hand the loader's working memory back to the system */
+#endif
     return ok;
 }
 
