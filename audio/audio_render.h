@@ -394,7 +394,7 @@ static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR)
         struct tsf_bank *bank = item->begin == 0 ? &keyBanks[key] : NULL;
         if (bank) {
             int collect = audioEngine.dense && item->singleOwner && item->end >= BANK_KEY_VOICES;
-            tsf_bank_begin(lanes, bank, frames, audioEngine.soundFont->outSampleRate, (TSF_BOOL)collect);
+            tsf_bank_begin(lanes, bank, frames, audioEngine.soundFont->outSampleRate, (TSF_BOOL)collect, (tsf_u64)audioEngine.sampleClock);
             if (!audioEngine.splitKeys) {
                 loopTendKey(key);
             }

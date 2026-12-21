@@ -1172,7 +1172,7 @@ static void tsf_voice_envelope_setup(struct tsf_voice_envelope* e, struct tsf_en
 static float tsf_ipowf(float b, int n)
 {
 	float r = 1.0f;
-	while (n > 0) { if (n & 1) r *= b; n >>= 1; if (n) b *= b; }
+	for (int i = 0; i < 5 || n; i++) { const float factor[2] = { 1.0f, b }; r *= factor[n & 1]; n >>= 1; b *= b; } /* no branch on the bits of n: they are random */
 	return r;
 }
 
@@ -1787,11 +1787,28 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 struct tsf_bank_filter { struct tsf_voice_lowpass lowpass; float panL, panR; int grid; unsigned key; TSF_BOOL used; };
 struct tsf_bank { int count; struct tsf_bank_filter filters[TSF_BANK_FILTERS]; };
 
+/* Voices of a key with the same pitch ratio, summed before they are interpolated: that is linear too, so it can be done once for the sum. A bus runs through
+   the source samples at `phase`, a voice is added shifted by the constant fraction of a sample between the two (4 point Lagrange). One bus per ratio and filter. */
+#define TSF_BUSES 32
+#define TSF_BUS_RATIO 4 /* highest pitch ratio */
+#define TSF_BUS_GROUPS (TSF_LANES_MAXN * TSF_BUS_RATIO / 16 + 1) /* of 16 source samples */
+#define TSF_BUS_GAINS 24 /* effect chunks, and some for what a bus reaches beyond the block */
+#define TSF_BUS_PHASE(B, INC) ((tsf_u64)(tsf_u32)((B)->clock * (INC))) /* position of a bus at the start of the block: 0 to 1; continues from block to block */
+struct tsf_bus
+{
+	tsf_u64 inc; int filter, groups;
+	/* 8 even samples, then the 8 odd ones. Aligned to cache lines, and with some groups more than needed so that neighbouring buses are not nearly a multiple of 4 KB
+	   apart, which the CPU would mistake for the same address when both are written in turn. */
+	float sum[TSF_BUS_GROUPS + 15][16] __attribute__((aligned(64)));
+};
+
 struct tsf_lanes
 {
+	struct tsf_bus buses[TSF_BUSES]; int numBuses; signed char busHint[TSF_BANK_FILTERS]; /* per filter: the bus found last */
+	tsf_u64 clock; /* samples rendered so far: makes the phase of a bus continue from block to block */
 	struct tsf_bank* bank; /* if set, filtered voices are collected for its filters (tsf_bank_begin / tsf_bank_end) instead of taking a lane */
 	int bankHint; /* the filter found last */
-	float bankInput[TSF_BANK_FILTERS][TSF_LANES_MAXN];
+	float bankInput[TSF_BANK_FILTERS][TSF_LANES_MAXN] __attribute__((aligned(64)));
 	int count, frames;
 	unsigned int fixed; /* bit per lane: the cutoff is not modulated, the coefficients come from the voice instead of cents[][] */
 	float cents[TSF_LANES_CHUNKS][TSF_LANES];
@@ -2212,10 +2229,234 @@ TSF_AVX2_FN static int tsf_bank_add(struct tsf_lanes* B, struct tsf_voice* v, in
 	return 1;
 }
 
+static struct tsf_bus* tsf_bus_find(struct tsf_lanes* B, int filter, tsf_u64 inc)
+{
+	int i = B->busHint[filter]; struct tsf_bus* bus;
+	if (i < B->numBuses && B->buses[i].filter == filter && B->buses[i].inc == inc) return &B->buses[i];
+	for (i = 0; i < B->numBuses; i++) if (B->buses[i].filter == filter && B->buses[i].inc == inc) break;
+	if (i == TSF_BUSES) return TSF_NULL;
+	bus = &B->buses[i]; B->busHint[filter] = (signed char)i;
+	if (i == B->numBuses)
+	{
+		B->numBuses++; bus->filter = filter; bus->inc = inc;
+		bus->groups = (int)((TSF_BUS_PHASE(B, inc) + (tsf_u64)(B->frames - 1) * inc) >> 32) / 16 + 1; /* and one for what the taps reach beyond it */
+		memset(bus->sum, 0, (size_t)(bus->groups + 1) * sizeof(bus->sum[0]));
+	}
+	return bus;
+}
+
+/* Adds `groups` groups of 16 samples to one or two buses. Each group has a gain or, if ramp is set, a gain that goes on to the one of the next group. */
+TSF_AVX2_INLINE void tsf_bus_mix(float (*TSF_RESTRICT lo)[16], float (*TSF_RESTRICT hi)[16], const short* TSF_RESTRICT in, __m256i taps01, __m256i taps23, int groups,
+                                 const float* TSF_RESTRICT gainLo, const float* TSF_RESTRICT gainHi, TSF_BOOL ramp, TSF_BOOL two)
+{
+	const __m256 rampEven = _mm256_setr_ps(0, 2 / 16.0f, 4 / 16.0f, 6 / 16.0f, 8 / 16.0f, 10 / 16.0f, 12 / 16.0f, 14 / 16.0f), rampOdd = _mm256_add_ps(rampEven, _mm256_set1_ps(1 / 16.0f));
+	for (int g = 0; g < groups; g++, in += 16)
+	{
+		const __m256 even = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)(in - 1)), taps01), _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)(in + 1)), taps23)));
+		const __m256 odd = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)in), taps01), _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)(in + 2)), taps23)));
+		#pragma GCC unroll 2
+		for (int b = 0; b <= two; b++)
+		{
+			float* sum = (b ? hi : lo)[g]; const float* gain = (b ? gainHi : gainLo) + g;
+			__m256 gainEven = _mm256_broadcast_ss(gain), gainOdd = gainEven;
+			if (ramp)
+			{
+				const __m256 change = _mm256_sub_ps(_mm256_broadcast_ss(gain + 1), gainEven);
+				gainOdd = _mm256_fmadd_ps(change, rampOdd, gainEven); gainEven = _mm256_fmadd_ps(change, rampEven, gainEven);
+			}
+			_mm256_storeu_ps(sum, _mm256_fmadd_ps(even, gainEven, _mm256_loadu_ps(sum)));
+			_mm256_storeu_ps(sum + 8, _mm256_fmadd_ps(odd, gainOdd, _mm256_loadu_ps(sum + 8)));
+		}
+	}
+}
+
+/* Gains of the groups from those of the effect chunks. at: position in the chunks of the middle of the first group or, for a ramp, of its start; step: to the next; both 16.16. Writes up to 7 more. */
+TSF_AVX2_INLINE void tsf_bus_gains(float* out, const float* chunks, int groups, int at, int step, TSF_BOOL ramp)
+{
+	__m256i pos = _mm256_add_epi32(_mm256_set1_epi32(ramp ? at - 32768 : at), _mm256_mullo_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), _mm256_set1_epi32(step))); /* ramp: a chunk's gain is what it has in its middle */
+	for (int g = 0; g < groups + ramp; g += 8, pos = _mm256_add_epi32(pos, _mm256_set1_epi32(step * 8)))
+	{
+		const __m256i p = _mm256_max_epi32(_mm256_set1_epi32(-65536), _mm256_min_epi32(pos, _mm256_set1_epi32((TSF_BUS_GAINS - 2) * 65536))), i = _mm256_srai_epi32(p, 16);
+		__m256 gain = _mm256_i32gather_ps(chunks, i, 4);
+		if (ramp) gain = _mm256_fmadd_ps(_mm256_sub_ps(_mm256_i32gather_ps(chunks + 1, i, 4), gain), _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(p, _mm256_set1_epi32(65535))), _mm256_set1_ps(1.0f / 65536.0f)), gain);
+		_mm256_storeu_ps(out + g, gain);
+	}
+}
+
+/* n samples of a voice from position `from` on, the way it plays them: silence before `first`, then around the loop if there is one (loopEnd >= 0). */
+TSF_AVX2_FN static const short* tsf_bus_unroll(short* out, const short* input, long long from, int n, long long first, long long loopStart, long long loopEnd)
+{
+	for (int i = 0, run; i < n; i += run, from += run)
+	{
+		run = n - i;
+		if (from < first) { if (run > first - from) run = (int)(first - from); memset(out + i, 0, (size_t)run * sizeof(short)); continue; }
+		if (loopEnd >= 0) { while (from > loopEnd) from -= loopEnd - loopStart + 1; if (run > loopEnd - from + 1) run = (int)(loopEnd - from + 1); }
+		memcpy(out + i, input + from, (size_t)run * sizeof(short));
+	}
+	return out;
+}
+
+/* The gains and cutoffs of a voice whose envelopes stay in their segments, for its first chunk (gain0, cents0) and all that follow (starting with gain1, cents1), in one go.
+   Exponential: the gain is multiplied by step from chunk to chunk, otherwise step is added. Cutoffs stop at the last of the `used` chunks. */
+TSF_AVX2_FN static void tsf_bus_rows(float* gain, float* cents, int used, float gain0, float gain1, float step, TSF_BOOL exponential, float cents0, float cents1, float centsStep)
+{
+	const __m256 one = _mm256_set1_ps(1.0f), index = _mm256_setr_ps(-1, 0, 1, 2, 3, 4, 5, 6), last = _mm256_set1_ps((float)(used - 2));
+	__m256 k = index; int i;
+	if (used == 1) { cents1 = cents0; centsStep = 0.0f; }
+	if (exponential)
+	{
+		const float step2 = step * step, step4 = step2 * step2;
+		const __m256 powers = _mm256_mul_ps(_mm256_mul_ps(_mm256_blend_ps(one, _mm256_set1_ps(step), 0xAA), _mm256_blend_ps(one, _mm256_set1_ps(step2), 0xCC)), _mm256_blend_ps(one, _mm256_set1_ps(step4), 0xF0));
+		const __m256 second = _mm256_mul_ps(powers, _mm256_set1_ps(gain1 * step4 * step2 * step));
+		_mm256_storeu_ps(gain, _mm256_blend_ps(_mm256_mul_ps(_mm256_permutevar8x32_ps(powers, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)), _mm256_set1_ps(gain1)), _mm256_set1_ps(gain0), 1));
+		_mm256_storeu_ps(gain + 8, second); _mm256_storeu_ps(gain + 16, _mm256_mul_ps(second, _mm256_set1_ps(step4 * step4)));
+	}
+	for (i = 0; i < TSF_BUS_GAINS; i += 8, k = _mm256_add_ps(k, _mm256_set1_ps(8.0f)))
+	{
+		__m256 c = _mm256_fmadd_ps(_mm256_min_ps(k, last), _mm256_set1_ps(centsStep), _mm256_set1_ps(cents1)), g = _mm256_fmadd_ps(k, _mm256_set1_ps(step), _mm256_set1_ps(gain1));
+		if (!i) { c = _mm256_blend_ps(c, _mm256_set1_ps(cents0), 1); g = _mm256_blend_ps(g, _mm256_set1_ps(gain0), 1); }
+		_mm256_storeu_ps(cents + i, c); if (!exponential) _mm256_storeu_ps(gain + i, g);
+	}
+}
+
+/* Like tsf_bank_add, but takes the voice from its samples, `phase` being its position at sample `start` of the block, and adds it to buses. gain and cents:
+   those of its chunks, TSF_BUS_GAINS long, of which it uses `used`. */
+TSF_AVX2_FN static int tsf_bus_add(struct tsf_lanes* B, struct tsf_voice* v, float* gain, const float* cents, int used, const short* input, tsf_u64 phase, tsf_u64 inc, TSF_BOOL looping, int start, int head, TSF_BOOL moving)
+{
+	const tsf_u64 busStart = TSF_BUS_PHASE(B, inc) + (tsf_u64)start * inc;
+	const long long from = (long long)(phase - busStart), first = (start ? (long long)(phase >> 32) : 0); /* from: the voice's position at sample 0 of the bus, 32.32 */
+	const int skip = (int)(busStart >> 32) > 2 ? ((int)(busStart >> 32) - 2) / 16 : 0; /* groups before the voice starts; the taps reach two samples back */
+	const int groups = (int)((TSF_BUS_PHASE(B, inc) + (tsf_u64)(B->frames - 1) * inc) >> 32) / 16 + 2 - skip; /* as in tsf_bus_find */
+	const long long at = (from >> 32) + skip * 16; const int need = groups * 16 + 3;
+	const TSF_BOOL ramp = (inc < ((tsf_u64)1 << 31)); /* below a pitch ratio of 1/2 a group lasts longer than an effect chunk */
+	struct tsf_bank_filter* F = B->bank->filters; int i;
+	float groupLo[TSF_BUS_GROUPS + 12], groupHi[TSF_BUS_GROUPS + 12]; short copy[TSF_BUS_GROUPS * 16 + 64];
+	if (inc > ((tsf_u64)TSF_BUS_RATIO << 32) || (!looping && at + need >= (long long)v->region->end)) return 0;
+	if (moving ? B->bank->count > TSF_BANK_FILTERS - 2 || B->numBuses > TSF_BUSES - 2 : B->numBuses == TSF_BUSES) return 0;
+
+	const float d = (float)((tsf_u32)from >> 8) * (1.0f / 16777216.0f), e = 1.0f - d, q = d * e;
+	const __m128i w = _mm_cvtps_epi32(_mm_mul_ps(_mm_setr_ps(q * (1.0f + e) * (-1.0f / 6.0f), e * (1.0f + 0.5f * q), d * (1.0f + 0.5f * q), q * (1.0f + d) * (-1.0f / 6.0f)), _mm_set1_ps(16384.0f)));
+	const __m256i w16 = _mm256_broadcastsi128_si256(_mm_packs_epi32(w, w)), taps01 = _mm256_shuffle_epi32(w16, 0x00), taps23 = _mm256_shuffle_epi32(w16, 0x55);
+	const short* in = input + at;
+	if (at - 1 < first || (looping && at + need - 1 > (long long)v->loopEnd))
+		in = tsf_bus_unroll(copy, input, at - 1, need + 1, first, v->loopStart, looping ? (long long)v->loopEnd : -1) + 1;
+
+	/* time runs with the source samples here: where in the gain tables (one entry per effect chunk) the first group's middle is */
+	const float perSample = 4294967296.0f / (float)inc * (65536.0f / TSF_LANES_FX);
+	const int gainAt = (int)(((float)(skip * 16 + (ramp ? 0 : 8)) - (float)(busStart >> 8) * (1.0f / 16777216.0f)) * perSample) + (TSF_LANES_FX - head) * (65536 / TSF_LANES_FX);
+	const int gainStep = (int)(perSample * 16.0f);
+	const float gain0 = gain[0], scale = TSF_SAMPLE_SCALE / 16384.0f;
+	if (!moving)
+	{
+		const int filter = tsf_bank_find(B, v, TSF_BANK_FIXED);
+		if (filter < 0) return 0;
+		tsf_bank_take_state(&F[filter].lowpass, &v->lowpass, gain0);
+		for (i = 0; i < TSF_BUS_GAINS; i += 8) _mm256_storeu_ps(gain + i, _mm256_mul_ps(_mm256_loadu_ps(gain + i), _mm256_set1_ps(scale)));
+		gain[-1] = gain[0];
+		float (*sum)[16] = tsf_bus_find(B, filter, inc)->sum + skip;
+		tsf_bus_gains(groupLo, gain, groups, gainAt, gainStep, ramp);
+		if (ramp) tsf_bus_mix(sum, TSF_NULL, in, taps01, taps23, groups, groupLo, TSF_NULL, 1, 0);
+		else tsf_bus_mix(sum, TSF_NULL, in, taps01, taps23, groups, groupLo, TSF_NULL, 0, 0);
+	}
+	else
+	{
+		struct tsf_bus *busLo = TSF_NULL, *busHi = TSF_NULL; int from0, next, grids[TSF_BUS_GAINS]; float loAll[TSF_BUS_GAINS], hiAll[TSF_BUS_GAINS], *lo = loAll, *hi = hiAll, part[2][8 + TSF_BUS_GAINS];
+		for (i = 0; i < TSF_BUS_GAINS; i += 8)
+		{
+			const __m256 pos = _mm256_mul_ps(_mm256_loadu_ps(cents + i), _mm256_set1_ps(1.0f / TSF_BANK_CENTS)), below = _mm256_floor_ps(pos), g = _mm256_mul_ps(_mm256_loadu_ps(gain + i), _mm256_set1_ps(scale));
+			const __m256 toHi = _mm256_mul_ps(g, _mm256_sub_ps(pos, below));
+			_mm256_storeu_si256((__m256i*)(grids + i), _mm256_cvtps_epi32(below)); _mm256_storeu_ps(hiAll + i, toHi); _mm256_storeu_ps(loAll + i, _mm256_sub_ps(g, toHi));
+		}
+		/* a cutoff that crosses a line of the grid is added in parts, each silent outside of its chunks */
+		for (from0 = 0; from0 < used; from0 = next)
+		{
+			const int filterLo = tsf_bank_find(B, v, grids[from0]), filterHi = tsf_bank_find(B, v, grids[from0] + 1);
+			struct tsf_bus *newLo = (filterLo < 0 ? TSF_NULL : tsf_bus_find(B, filterLo, inc)), *newHi = (filterHi < 0 ? TSF_NULL : tsf_bus_find(B, filterHi, inc));
+			int begin = 0, end = groups;
+			for (next = from0 + 1; next < used && grids[next] == grids[from0]; next++) {}
+			if (newLo && newHi) { busLo = newLo; busHi = newHi; } /* else full in the middle of a fast sweep: stay on the last two */
+			if (!from0)
+			{
+				const float toHi = cents[0] * (1.0f / TSF_BANK_CENTS) - (float)grids[0];
+				tsf_bank_take_state(&F[filterLo].lowpass, &v->lowpass, gain0 * (1.0f - toHi)); tsf_bank_take_state(&F[filterHi].lowpass, &v->lowpass, gain0 * toHi);
+			}
+			{
+				const int last = (next == used ? TSF_BUS_GAINS : next);
+				memset(part, 0, sizeof(part)); lo = part[0] + 8; hi = part[1] + 8;
+				for (i = from0; i < last; i++) { lo[i] = loAll[i]; hi[i] = hiAll[i]; }
+				if (!from0) { lo[-1] = lo[0]; hi[-1] = hi[0]; }
+				if (from0) { begin = ((from0 - 1) * 65536 - gainAt) / gainStep; begin = (begin < 0 ? 0 : begin > groups ? groups : begin); }
+				if (next < used) { end = ((next + 1) * 65536 - gainAt) / gainStep + 1; end = (end < begin ? begin : end > groups ? groups : end); }
+			}
+			tsf_bus_gains(groupLo, lo, end - begin, gainAt + begin * gainStep, gainStep, ramp); tsf_bus_gains(groupHi, hi, end - begin, gainAt + begin * gainStep, gainStep, ramp);
+			if (ramp) tsf_bus_mix(busLo->sum + skip + begin, busHi->sum + skip + begin, in + begin * 16, taps01, taps23, end - begin, groupLo, groupHi, 1, 1);
+			else tsf_bus_mix(busLo->sum + skip + begin, busHi->sum + skip + begin, in + begin * 16, taps01, taps23, end - begin, groupLo, groupHi, 0, 1);
+		}
+	}
+	v->lowpass.z1 = v->lowpass.z2 = 0.0f;
+	return 1;
+}
+
+/* 4 point Lagrange interpolation of n samples from `phase` on (writes up to 7 more); in[-1] must exist. */
+TSF_AVX2_FN static void tsf_bus_interp(const float* in, tsf_u64 phase, tsf_u64 inc, float* out, int n)
+{
+	const __m256 one = _mm256_set1_ps(1.0f), half = _mm256_set1_ps(0.5f), sixth = _mm256_set1_ps(-1.0f / 6.0f);
+	const TSF_BOOL near = (inc <= ((tsf_u64)1 << 32)), wide = (inc > ((tsf_u64)2 << 32));
+	const __m256i iota = near || wide ? _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7) : _mm256_setr_epi32(0, 1, 2, 3, 0, 1, 2, 3);
+	const __m256i steps = _mm256_mullo_epi32(iota, _mm256_set1_epi32((int)(inc >> (wide ? 6 : 4)))); /* 4.28 or, for ratios above 2, 6.26 */
+	for (int i = 0; i < n; i += 8, phase += inc * 8)
+	{
+		const float *src = in + (phase >> 32), *src4 = src; __m256i rel, at; __m256 p[4], d;
+		if (wide)
+		{
+			rel = _mm256_add_epi32(steps, _mm256_set1_epi32((int)((unsigned int)phase >> 6))); at = _mm256_srli_epi32(rel, 26);
+			for (int k = 0; k < 4; k++) p[k] = _mm256_i32gather_ps(src + k - 1, at, 4);
+			d = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(rel, _mm256_set1_epi32(0x03FFFFFF))), _mm256_set1_ps(1.0f / 67108864.0f));
+		}
+		else
+		{
+			unsigned int frac = (unsigned int)phase >> 4, frac4 = frac;
+			if (!near) { const tsf_u64 mid = phase + inc * 4; src4 = in + (mid >> 32); frac4 = (unsigned int)mid >> 4; }
+			rel = _mm256_add_epi32(steps, _mm256_setr_m128i(_mm_set1_epi32((int)frac), _mm_set1_epi32((int)frac4))); at = _mm256_srli_epi32(rel, 28);
+			for (int k = 0; k < 4; k++)
+			{
+				p[k] = _mm256_permutevar8x32_ps(_mm256_loadu_ps(src + k - 1), at);
+				if (!near) p[k] = _mm256_blend_ps(p[k], _mm256_permutevar8x32_ps(_mm256_loadu_ps(src4 + k - 1), at), 0xF0);
+			}
+			d = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(rel, _mm256_set1_epi32(0x0FFFFFFF))), _mm256_set1_ps(1.0f / 268435456.0f));
+		}
+		/* the weights of the outer two are -q (1 + e) / 6 and -q (1 + d) / 6, of the inner two e (1 + q / 2) and d (1 + q / 2), with e = 1 - d, q = d e */
+		const __m256 e = _mm256_sub_ps(one, d), q = _mm256_mul_ps(d, e);
+		const __m256 inner = _mm256_fmadd_ps(_mm256_sub_ps(p[2], p[1]), d, p[1]), outer = _mm256_fmadd_ps(p[0], _mm256_add_ps(one, e), _mm256_mul_ps(p[3], _mm256_add_ps(one, d)));
+		_mm256_storeu_ps(out + i, _mm256_fmadd_ps(inner, _mm256_fmadd_ps(q, half, one), _mm256_mul_ps(_mm256_mul_ps(q, sixth), outer)));
+	}
+}
+
+/* Interpolates the buses and adds them to the input of their filters. */
+TSF_AVX2_FN static void tsf_bus_end(struct tsf_lanes* B)
+{
+	float line[16 + (TSF_BUS_GROUPS + 1) * 16 + 32] __attribute__((aligned(64))), out[TSF_LANES_MAXN + 8] __attribute__((aligned(64)));
+	_mm256_storeu_ps(line + 8, _mm256_setzero_ps());
+	for (int i = 0; i < B->numBuses; i++)
+	{
+		const struct tsf_bus* bus = &B->buses[i]; float* to = line + 16;
+		for (int g = 0; g <= bus->groups; g++, to += 16)
+		{
+			const __m256 even = _mm256_loadu_ps(bus->sum[g]), odd = _mm256_loadu_ps(bus->sum[g] + 8), a = _mm256_unpacklo_ps(even, odd), b = _mm256_unpackhi_ps(even, odd);
+			_mm256_storeu_ps(to, _mm256_permute2f128_ps(a, b, 0x20)); _mm256_storeu_ps(to + 8, _mm256_permute2f128_ps(a, b, 0x31));
+		}
+		memset(to, 0, 24 * sizeof(float));
+		tsf_bus_interp(line + 16, TSF_BUS_PHASE(B, bus->inc), bus->inc, out, B->frames);
+		tsf_bank_mix(B->bankInput[bus->filter], out, B->frames, 1.0f);
+	}
+	B->numBuses = 0;
+}
+
 /* Before the voices of a key: forgets the filters that have rung out. collect: voices may use the bank in this block. */
-static void tsf_bank_begin(struct tsf_lanes* B, struct tsf_bank* bank, int frames, float rate, TSF_BOOL collect)
+static void tsf_bank_begin(struct tsf_lanes* B, struct tsf_bank* bank, int frames, float rate, TSF_BOOL collect, tsf_u64 clock)
 {
 	int i, n = 0;
+	B->clock = clock; B->numBuses = 0;
 	for (i = 0; i < bank->count; i++)
 	{
 		const struct tsf_bank_filter* F = &bank->filters[i];
@@ -2244,6 +2485,7 @@ static void tsf_lanes_set_filter(struct tsf_lanes* B, struct tsf_voice_lowpass* 
 static void tsf_bank_end(struct tsf_lanes* B, struct tsf_bank* bank, float* outL, float* outR)
 {
 	const int frames = B->frames, chunks = frames / TSF_LANES_FX + 1; int i, k;
+	if (B->numBuses) tsf_bus_end(B);
 	for (i = 0; i < bank->count; i++)
 	{
 		struct tsf_bank_filter* F = &bank->filters[i]; const int lane = B->count;
@@ -2284,7 +2526,8 @@ static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v,
 	#define TSF_INTERP(PHASE, INC, OUT, N) (f->floatSamples ? tsf_lanes_interp_f(f->floatSamples, PHASE, INC, OUT, N, looping, v->loopStart, v->loopEnd) \
 		: tsf_lanes_interp_16(f->fontSamples, PHASE, INC, OUT, N, looping, v->loopStart, v->loopEnd))
 
-	TSF_BOOL moving = dynamicLowpass; float lastCents = 0.0f; /* moving: coefficients come from cents[][] */
+	TSF_BOOL moving = dynamicLowpass; float firstCents = 0.0f, lastCents = 0.0f, rowGainAt[8 + TSF_BUS_GAINS], *rowGain = rowGainAt + 8, rowCents[TSF_BUS_GAINS]; /* moving: coefficients come from cents[][] */
+	int used = 0; /* chunks in rowGain and rowCents, if they are in there instead of gain[][] and cents[][] */
 	float ampEnd = 0.0f, modEnd = 0.0f; TSF_BOOL steady = (stop < 0 && !dynamicPitch && !dynamicGain && !updateModLFO && v->ampenv.samplesUntilNextSegment > n && (!updateModEnv || v->modenv.samplesUntilNextSegment > n));
 	if (steady)
 	{
@@ -2294,39 +2537,52 @@ static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v,
 		const float baseCents = (float)(region->initialFilterFc + v->lowpass.controlCents), toCents = (float)region->modEnvToFilterFc, noteGain = v->noteGain;
 		const float modStep = updateModEnv ? mod->slope * TSF_LANES_FX : 0.0f;
 		float level = amp->level, mlevel = mod->level;
-		B->gain[first][lane] = noteGain * level; B->cents[first][lane] = baseCents + mlevel * toCents;
-		if (updateModEnv) mlevel += mod->slope * head;
-		if (amp->segmentIsExponential)
+		if (B->bank && !f->floatSamples)
 		{
-			const float block = amp->slopeBlock;
-			level *= (head == TSF_LANES_FX ? block : tsf_ipowf(amp->slope, head));
-			for (c = first + 1; c < body; c++) { B->gain[c][lane] = noteGain * level; level *= block; B->cents[c][lane] = baseCents + mlevel * toCents; mlevel += modStep; }
-			if (tail) { B->gain[c][lane] = noteGain * level; level *= tsf_ipowf(amp->slope, tail); }
+			const float level1 = (amp->segmentIsExponential ? level * (head == TSF_LANES_FX ? amp->slopeBlock : tsf_ipowf(amp->slope, head)) : level + amp->slope * head);
+			const float mlevel1 = (updateModEnv ? mlevel + mod->slope * head : mlevel);
+			used = body - first + (tail != 0); c = first + used;
+			tsf_bus_rows(rowGain, rowCents, used, noteGain * level, noteGain * level1, amp->segmentIsExponential ? amp->slopeBlock : noteGain * amp->slope * TSF_LANES_FX, amp->segmentIsExponential,
+				baseCents + mlevel * toCents, baseCents + mlevel1 * toCents, modStep * toCents);
+			level = (amp->segmentIsExponential ? level1 * tsf_ipowf(amp->slopeBlock, body - first - 1) * (tail ? tsf_ipowf(amp->slope, tail) : 1.0f) : level + amp->slope * n);
+			if (updateModEnv) mlevel += mod->slope * n;
+			firstCents = rowCents[0]; lastCents = rowCents[used - 1];
 		}
 		else
 		{
-			const float step = amp->slope * TSF_LANES_FX;
-			level += amp->slope * head;
-			for (c = first + 1; c < body; c++) { B->gain[c][lane] = noteGain * level; level += step; B->cents[c][lane] = baseCents + mlevel * toCents; mlevel += modStep; }
-			if (tail) { B->gain[c][lane] = noteGain * level; level += amp->slope * tail; }
+			B->gain[first][lane] = noteGain * level; B->cents[first][lane] = baseCents + mlevel * toCents;
+			if (updateModEnv) mlevel += mod->slope * head;
+			if (amp->segmentIsExponential)
+			{
+				const float block = amp->slopeBlock;
+				level *= (head == TSF_LANES_FX ? block : tsf_ipowf(amp->slope, head));
+				for (c = first + 1; c < body; c++) { B->gain[c][lane] = noteGain * level; level *= block; B->cents[c][lane] = baseCents + mlevel * toCents; mlevel += modStep; }
+				if (tail) { B->gain[c][lane] = noteGain * level; level *= tsf_ipowf(amp->slope, tail); }
+			}
+			else
+			{
+				const float step = amp->slope * TSF_LANES_FX;
+				level += amp->slope * head;
+				for (c = first + 1; c < body; c++) { B->gain[c][lane] = noteGain * level; level += step; B->cents[c][lane] = baseCents + mlevel * toCents; mlevel += modStep; }
+				if (tail) { B->gain[c][lane] = noteGain * level; level += amp->slope * tail; }
+			}
+			if (tail) { B->cents[c][lane] = baseCents + mlevel * toCents; if (updateModEnv) mlevel += mod->slope * tail; c++; }
+			firstCents = B->cents[first][lane]; lastCents = B->cents[c - 1][lane];
 		}
-		if (tail) { B->cents[c][lane] = baseCents + mlevel * toCents; if (updateModEnv) mlevel += mod->slope * tail; c++; }
 		ampEnd = level; modEnd = mlevel;
 		/* a release that ends in this block has to be found chunk by chunk */
 		if (amp->segment == TSF_SEGMENT_RELEASE && level * noteGain < tsf_releaseKill) steady = TSF_FALSE;
 		/* cutoff settled: keep the voice's coefficients, they may carry a MIDI filter controller */
-		else if (dynamicLowpass && B->cents[first][lane] == v->lpFres && B->cents[c - 1][lane] == v->lpFres) moving = TSF_FALSE;
+		else if (dynamicLowpass && firstCents == v->lpFres && lastCents == v->lpFres) moving = TSF_FALSE;
 	}
 	if (steady)
 	{
 		filtered = v->lowpass.active;
 		if (moving) /* the envelope is linear: its ends bound the cutoff */
 		{
-			const float c0 = B->cents[first][lane], c1 = B->cents[c - 1][lane];
-			filtered = (c0 <= 13500.0f);
-			if (filtered != (c1 <= 13500.0f)) return 0;
+			filtered = (firstCents <= 13500.0f);
+			if (filtered != (lastCents <= 13500.0f)) return 0;
 		}
-		if (moving) lastCents = B->cents[c - 1][lane];
 		v->ampenv.level = ampEnd; v->ampenv.samplesUntilNextSegment -= n;
 		if (updateModEnv) { v->modenv.level = modEnd; v->modenv.samplesUntilNextSegment -= n; }
 		done = n;
@@ -2377,11 +2633,28 @@ static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v,
 			if (v->ampenv.segment == TSF_SEGMENT_DONE || (v->ampenv.segment == TSF_SEGMENT_RELEASE && !dynamicGain && v->ampenv.level * noteGain < tsf_releaseKill)) { alive = 0; c++; break; }
 		}
 	}
+	if (filtered && !moving && v->lowpass.a0 < 0.0f) tsf_voice_lowpass_cutoff(&v->lowpass, v->lpFres, rate);
+	const TSF_BOOL inBus = (filtered && B->bank && !dynamicPitch && !f->floatSamples && !v->lowpass.isControlled && !scaleTo);
+	if (!steady && inBus)
+	{
+		used = c - first;
+		for (int i = 0; i < used; i++) { rowGain[i] = B->gain[first + i][lane]; rowCents[i] = B->cents[first + i][lane]; }
+		for (int i = used; i < TSF_BUS_GAINS; i++) { rowGain[i] = (alive ? rowGain[used - 1] : 0.0f); rowCents[i] = rowCents[used - 1]; }
+	}
+	if (inBus && tsf_bus_add(B, v, rowGain, rowCents, used, f->fontSamples, phase, inc, looping, start, head, moving))
+	{
+		if (moving) { v->lowpass.active = TSF_TRUE; v->lpFres = lastCents; v->lowpass.a0 = -1.0f; }
+		phase += inc * (tsf_u64)done;
+		if (looping) while (phase >= ((tsf_u64)v->loopEnd + 1) << 32) phase -= (tsf_u64)(v->loopEnd - v->loopStart + 1) << 32;
+		v->fxPos = shift; v->sourceSamplePosition = (double)phase * (1.0 / 4294967296.0);
+		if (!alive) tsf_voice_kill(v);
+		return 2;
+	}
+	if (steady && used) for (int i = 0; i < used; i++) { B->gain[first + i][lane] = rowGain[i]; B->cents[first + i][lane] = rowCents[i]; }
 	if (!dynamicPitch) phase = TSF_INTERP(phase, inc, x, done);
 	#undef TSF_INTERP
 	for (int i = scaleFrom; i < scaleTo; i++) x[i] *= scale;
 
-	if (filtered && !moving && v->lowpass.a0 < 0.0f) tsf_voice_lowpass_cutoff(&v->lowpass, v->lpFres, rate);
 	if (filtered && B->bank && !v->lowpass.isControlled && tsf_bank_add(B, v, lane, first, x, start, head, done, moving))
 	{
 		if (moving) { v->lowpass.active = TSF_TRUE; v->lpFres = lastCents; v->lowpass.a0 = -1.0f; moving = TSF_FALSE; } /* coefficients are left stale (a0 < 0); a filter controller may still replace them */
@@ -2419,7 +2692,7 @@ static int tsf_lanes_add(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int s
 struct tsf_bank { int count; };
 struct tsf_lanes { struct tsf_bank* bank; };
 static void tsf_lanes_flush(struct tsf_lanes* B, float* outL, float* outR) { (void)B, (void)outL, (void)outR; }
-static void tsf_bank_begin(struct tsf_lanes* B, struct tsf_bank* bank, int frames, float rate, TSF_BOOL collect) { (void)B, (void)bank, (void)frames, (void)rate, (void)collect; }
+static void tsf_bank_begin(struct tsf_lanes* B, struct tsf_bank* bank, int frames, float rate, TSF_BOOL collect, tsf_u64 clock) { (void)clock, (void)B, (void)bank, (void)frames, (void)rate, (void)collect; }
 static void tsf_bank_end(struct tsf_lanes* B, struct tsf_bank* bank, float* outL, float* outR) { (void)B, (void)bank, (void)outL, (void)outR; }
 static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int start, int stop, int frames, float* outL, float* outR)
 {
