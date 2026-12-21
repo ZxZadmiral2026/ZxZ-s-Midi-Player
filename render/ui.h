@@ -34,6 +34,9 @@ typedef enum {
 
 #define NOTICE_MS 1000
 
+#define PANEL_FILL   0x0B0D12
+#define PANEL_BORDER 0x2D3446
+
 typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
@@ -129,6 +132,17 @@ static int openNativeFileDialog(int isSoundFont, char *outPath, int outSize) {
     }
     return ok && outPath[0] != '\0';
 #endif
+}
+
+/* File name without its directories. */
+static const char *pathBasename(const char *path) {
+    const char *name = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            name = p + 1;
+        }
+    }
+    return name;
 }
 
 static void startSongLoad(AppState *app, const char *path) {
@@ -466,13 +480,7 @@ static void processPendingRequests(AppState *app) {
         pendingLoadedSong = NULL;
         audioSetSong(app->song, 1);
 
-        const char *basename = loadFilePath;
-        for (const char *p = loadFilePath; *p; p++) {
-            if (*p == '/' || *p == '\\') {
-                basename = p + 1;
-            }
-        }
-        snprintf(currentSongName, sizeof currentSongName, "%.120s", basename);
+        snprintf(currentSongName, sizeof currentSongName, "%.120s", pathBasename(loadFilePath));
         loadError[0] = '\0';
         SDL_AtomicSet(&loadState, 0);
     } else if (state == 3) {
@@ -569,6 +577,37 @@ static void drawPianoKeyboard(int rollBot, int keyboardHeight, const uint32_t *a
     drawRect(0, rollBot - 2, canvas.width, 2, 0xC8324B);
 }
 
+static int textWidth(const char *text, int scale) {
+    int numChars = 0;
+    for (; *text; text++) {
+        numChars += ((unsigned char)*text & 0xC0) != 0x80; /* UTF-8 continuation bytes take no space */
+    }
+    return numChars * 8 * scale;
+}
+
+static void drawTextCentered(int y, const char *text, uint32_t color, int scale) {
+    drawText((canvas.width - textWidth(text, scale)) / 2, y, text, color, scale);
+}
+
+/* Copies a name, cut to at most maxBytes with "..." at the end. */
+static void shortenName(char *out, size_t size, const char *name, int maxBytes) {
+    if ((int)strlen(name) <= maxBytes) {
+        snprintf(out, size, "%s", name);
+        return;
+    }
+    int keep = maxBytes > 3 ? maxBytes - 3 : 0;
+    while (keep > 0 && ((unsigned char)name[keep] & 0xC0) == 0x80) {
+        keep--; /* not inside a UTF-8 character */
+    }
+    snprintf(out, size, "%.*s...", keep, name);
+}
+
+/* The box behind text, so that it stays readable over the notes. */
+static void drawPanel(int x, int y, int w, int h, uint32_t border, int uiScale) {
+    drawRect(x, y, w, h, border);
+    drawRect(x + uiScale, y + uiScale, w - 2 * uiScale, h - 2 * uiScale, PANEL_FILL);
+}
+
 static void drawNoteSizeSlider(int uiScale, int barH, double spanSec) {
     int x0 = canvas.width - SIZE_SLIDER_WIDTH * uiScale;
     int trackX = canvas.width - (SIZE_SLIDER_WIDTH - 62) * uiScale;
@@ -584,8 +623,7 @@ static void drawNoteSizeSlider(int uiScale, int barH, double spanSec) {
 static void drawVoicesPerKeyBox(const VoicesInputBox *box, int uiScale, int barH) {
     int x = canvas.width - 272 * uiScale;
     int y = barH + 4 * uiScale;
-    drawRect(x, y, 130 * uiScale, 22 * uiScale, box->editing ? 0x4DA3FF : 0x2D3446);
-    drawRect(x + uiScale, y + uiScale, 128 * uiScale, 20 * uiScale, 0x0B0D12);
+    drawPanel(x, y, 130 * uiScale, 22 * uiScale, box->editing ? 0x4DA3FF : PANEL_BORDER, uiScale);
     drawText(x + 6 * uiScale, y + 3 * uiScale, "Voices/key", 0xC9D1E0, uiScale);
 
     char valText[16];
@@ -597,17 +635,8 @@ static void drawVoicesPerKeyBox(const VoicesInputBox *box, int uiScale, int barH
     drawText(x + 88 * uiScale, y + 3 * uiScale, valText, box->editing ? 0xFFFFFF : 0xFFC94D, uiScale);
 }
 
-/* Fills the part of the top bar between two fractions of its length. */
-static void drawProgressSpan(int uiScale, int barH, double from, double to, uint32_t color) {
-    int barX = 70 * uiScale;
-    int barW = canvas.width - (70 + SIZE_SLIDER_WIDTH) * uiScale;
-    int x0 = (int)(from * barW);
-    int x1 = (int)(to * barW);
-    drawRect(barX + x0, 0, x1 - x0, barH, color);
-}
-
 /* The file from left to right in the colours of its tracks and channels (as COLOR_BY_PART): dark once read, bright once its notes are merged. */
-static void drawLoadProgress(int uiScale, int barH) {
+static void drawLoadProgress(int x, int y, int w, int h) {
     int merged = SDL_AtomicGet(&loadSlicesMerged);
     int numRead = SDL_AtomicGet(&loadSlicesRead);
     for (int from = 0, to; from < numRead; from = to) {
@@ -616,51 +645,106 @@ static void drawLoadProgress(int uiScale, int barH) {
         for (to = from + 1; to < limit && loadSlicePart[to] == part; to++) {
         }
         uint32_t color = partColor(part);
-        drawProgressSpan(uiScale, barH, (double)from / LOAD_SLICES, (double)to / LOAD_SLICES,
-                         from < merged ? color : (color >> 1) & 0x7F7F7Fu);
+        int x0 = from * w / LOAD_SLICES;
+        int x1 = to * w / LOAD_SLICES;
+        drawRect(x + x0, y, x1 - x0, h, from < merged ? color : (color >> 1) & 0x7F7F7Fu);
     }
 }
 
-/* One row of the stats below the top bar. */
-static void drawStatLine(int uiScale, int barH, int row, const char *text, uint32_t color) {
-    int numChars = 0;
-    for (const char *p = text; *p; p++) {
-        numChars += ((unsigned char)*p & 0xC0) != 0x80; /* UTF-8 continuation bytes take no space */
+/* Name, status and progress bar of the file being loaded: in the middle of the window, but not above minY. */
+static void drawLoadBox(int uiScale, int minY) {
+    int w = 560 * uiScale;
+    if (w > canvas.width - 16 * uiScale) {
+        w = canvas.width - 16 * uiScale;
     }
-    int y = barH + (4 + row * 20) * uiScale;
-    drawRect(4 * uiScale, y, (numChars + 1) * 8 * uiScale, 20 * uiScale, 0x0B0D12);
-    drawText(8 * uiScale, y + 2 * uiScale, text, color, uiScale);
+    int h = 92 * uiScale;
+    int x = (canvas.width - w) / 2;
+    int y = (canvas.height - h) / 2;
+    if (y < minY) y = minY;
+    if (y > canvas.height - h) y = canvas.height - h;
+
+    int inX = x + 12 * uiScale;
+    int inW = w - 24 * uiScale;
+    char name[256];
+    char line[300];
+    shortenName(name, sizeof name, pathBasename(loadFilePath), inW / (8 * uiScale) - 13); /* leaves room for "Loading " and the percentage */
+    snprintf(line, sizeof line, "Loading %s", name);
+    drawPanel(x, y, w, h, PANEL_BORDER, uiScale);
+    drawText(inX, y + 10 * uiScale, line, 0xFFFFFF, uiScale);
+
+    loadStatusText(line, sizeof line);
+    drawText(inX, y + 32 * uiScale, line, 0xC9D1E0, uiScale);
+    snprintf(line, sizeof line, "%d%%", loadProgressPercent());
+    drawText(inX + inW - textWidth(line, uiScale), y + 10 * uiScale, line, 0xFFC94D, uiScale);
+
+    drawPanel(inX, y + 56 * uiScale, inW, 24 * uiScale, PANEL_BORDER, uiScale);
+    drawLoadProgress(inX + uiScale, y + 57 * uiScale, inW - 2 * uiScale, 22 * uiScale);
 }
 
-static void drawStats(const AppState *app, int uiScale, int barH) {
+#define STAT_ROW_H 20
+
+/* Lines of text in a box at the left. */
+static void drawStatBox(int uiScale, int y, const char lines[][512], int numLines, uint32_t color) {
+    int w = 0;
+    for (int i = 0; i < numLines; i++) {
+        int lineW = textWidth(lines[i], uiScale);
+        w = lineW > w ? lineW : w;
+    }
+    drawPanel(4 * uiScale, y, w + 12 * uiScale, (numLines * STAT_ROW_H + 4) * uiScale, PANEL_BORDER, uiScale);
+    for (int i = 0; i < numLines; i++) {
+        drawText(10 * uiScale, y + (4 + i * STAT_ROW_H) * uiScale, lines[i], color, uiScale);
+    }
+}
+
+/* The progress of the song as a fill of the top bar, with its name on top. */
+static void drawPlaybackBar(const AppState *app, int uiScale, int barH, int playing) {
+    int barW = canvas.width - (70 + SIZE_SLIDER_WIDTH) * uiScale;
+    double frac = app->shownPos / app->song->lengthSec;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    drawRect(70 * uiScale, 0, (int)(frac * barW), barH, 0x2B3A5C);
+
     char line[512];
     char tracks[32];
+    char name[256];
     snprintf(tracks, sizeof tracks, " | %d track%s", app->song->numTracks, app->song->numTracks == 1 ? "" : "s");
+    /* long names are cut so that the track count stays left of the slider */
+    int maxName = (barW - 16 * uiScale) / (8 * uiScale) - (int)strlen(tracks) - 3;
+    shortenName(name, sizeof name, currentSongName, maxName < 8 ? 8 : maxName);
+    snprintf(line, sizeof line, "%-2s %s%s", playing ? ">" : "||", name, tracks);
+    drawText(78 * uiScale, 7 * uiScale, line, 0xFFFFFF, uiScale);
+}
 
-    /* long names are cut so the track count stays left of the buttons */
-    int maxName = (canvas.width - 290 * uiScale) / (8 * uiScale) - (int)strlen(tracks);
-    maxName = maxName > 48 ? 48 : maxName < 8 ? 8 : maxName;
-    if ((int)strlen(currentSongName) > maxName) {
-        int keep = maxName - 3;
-        while (keep > 0 && ((unsigned char)currentSongName[keep] & 0xC0) == 0x80) {
-            keep--; /* not inside a UTF-8 character */
-        }
-        snprintf(line, sizeof line, "%.*s...%s", keep, currentSongName, tracks);
-    } else {
-        snprintf(line, sizeof line, "%s%s", currentSongName, tracks);
-    }
-    drawStatLine(uiScale, barH, 0, line, 0xC9D1E0);
+#define NUM_STAT_ROWS 5
 
-    snprintf(line, sizeof line, "speed %.1fx | %.0f fps", audioSettings.speed, app->fps);
-    drawStatLine(uiScale, barH, 1, line, 0xC9D1E0);
+static void drawStats(const AppState *app, int uiScale, int barH) {
+    char lines[NUM_STAT_ROWS][512];
+    int bucket = (int)(app->shownPos * 100.0);
+    if (bucket < 0) bucket = 0;
+    if (bucket >= app->song->numCumBuckets) bucket = app->song->numCumBuckets - 1;
+    uint64_t passed = app->song->cumNotes[bucket];
+    uint64_t nps = passed - app->song->cumNotes[bucket > 100 ? bucket - 100 : 0];
 
-    snprintf(line, sizeof line, "snd %d | load %d%%",
+    char passedStr[32], totalStr[32], npsStr[32];
+    formatWithCommas(passed, passedStr);
+    formatWithCommas(app->song->totalNotes, totalStr);
+    formatWithCommas(nps, npsStr);
+    int curSec = app->shownPos < 0.0 ? 0 : (int)app->shownPos;
+    int lenSec = (int)app->song->lengthSec;
+
+    snprintf(lines[0], sizeof lines[0], "%d:%02d / %d:%02d", curSec / 60, curSec % 60, lenSec / 60, lenSec % 60);
+    snprintf(lines[1], sizeof lines[1], "notes %s / %s", passedStr, totalStr);
+    snprintf(lines[2], sizeof lines[2], "nps %s", npsStr);
+    snprintf(lines[3], sizeof lines[3], "speed %.1fx | %.0f fps", audioSettings.speed, app->fps);
+    snprintf(lines[4], sizeof lines[4], "snd %d | load %d%%",
              atomic_load(&audioEngine.statActiveVoices), atomic_load(&audioEngine.statCpuLoadPct));
-    drawStatLine(uiScale, barH, 2, line, 0xC9D1E0);
+    drawStatBox(uiScale, barH + 4 * uiScale, lines, NUM_STAT_ROWS, 0xC9D1E0);
 
     if (app->notice == NOTICE_NONE || SDL_GetTicks() - app->noticeStart >= NOTICE_MS) {
         return;
     }
+    char *line = lines[0];
+    size_t size = sizeof lines[0];
     switch (app->notice) {
     case NOTICE_SILENT_NOTES: {
         uint64_t silentCount = 0;
@@ -669,20 +753,59 @@ static void drawStats(const AppState *app, int uiScale, int barH) {
         }
         char countStr[32];
         formatWithCommas(silentCount, countStr);
-        snprintf(line, sizeof line, "silent notes %s | velocity %d or lower", countStr, audioSettings.minVelocity);
+        snprintf(line, size, "silent notes %s | velocity %d or lower", countStr, audioSettings.minVelocity);
         break;
     }
     case NOTICE_DIM:
-        snprintf(line, sizeof line, "dim silent notes %s", dimSilentNotes ? "on" : "off");
+        snprintf(line, size, "dim silent notes %s", dimSilentNotes ? "on" : "off");
         break;
     case NOTICE_DRUMS:
-        snprintf(line, sizeof line, "drums %s", audioSettings.drumsEnabled ? "on" : "off");
+        snprintf(line, size, "drums %s", audioSettings.drumsEnabled ? "on" : "off");
         break;
     default:
-        snprintf(line, sizeof line, "colour by %s", COLOR_MODE_NAMES[app->colorMode]);
+        snprintf(line, size, "colour by %s", COLOR_MODE_NAMES[app->colorMode]);
         break;
     }
-    drawStatLine(uiScale, barH, 3, line, 0xFFC94D);
+    drawStatBox(uiScale, barH + (12 + NUM_STAT_ROWS * STAT_ROW_H) * uiScale, lines, 1, 0xFFC94D);
+}
+
+/* Name and invitation shown while no song is open. Returns the y below the box. */
+static int drawTitleBox(int uiScale, int y) {
+    const char *msg = "Runs about 1 billion notes! (this depends on ram), try a black mid file!";
+    int msgScale = textWidth(msg, 2 * uiScale) + 24 * uiScale <= canvas.width ? 2 * uiScale : uiScale;
+    int w = textWidth(msg, msgScale) + 24 * uiScale;
+    drawPanel((canvas.width - w) / 2, y, w, 106 * uiScale, PANEL_BORDER, uiScale);
+    drawTextCentered(y + 8 * uiScale, "A+ MIDI Player", 0xFFFFFF, 3 * uiScale);
+    drawTextCentered(y + 64 * uiScale, msg, 0xFFC94D, msgScale);
+    return y + 106 * uiScale;
+}
+
+/* Returns the y below the box. */
+static int drawHelpBox(int uiScale, int y) {
+    static const char *const HELP_LINES[] = {
+        "Space  play / pause      R  restart",
+        "Left/Right  skip 5s      Up/Down  note size",
+        "- =  speed               [ ]  volume",
+        "T  colour by channel / track / track+channel",
+        "F or F11  fullscreen     F1  help     Esc  quit",
+        "Play piano: Z S X D C V G B H N J M ,",
+        "PageUp/PageDown  octave   or click keys",
+        "; '  silent-note limit     P  drums",
+        "I  dim silent notes     L  voices per key (pool = 128 x)"
+    };
+    const int numLines = (int)(sizeof HELP_LINES / sizeof HELP_LINES[0]);
+    int w = 0;
+    for (int i = 0; i < numLines; i++) {
+        int lineW = textWidth(HELP_LINES[i], uiScale);
+        w = lineW > w ? lineW : w;
+    }
+    int x = (canvas.width - w) / 2;
+    int h = (numLines * 22 + 14) * uiScale;
+    drawPanel(x - 12 * uiScale, y, w + 24 * uiScale, h, PANEL_BORDER, uiScale);
+    for (int i = 0; i < numLines; i++) {
+        drawText(x, y + (10 + i * 22) * uiScale, HELP_LINES[i], 0xC9D1E0, uiScale);
+    }
+    return y + h;
 }
 
 static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playing) {
@@ -691,37 +814,10 @@ static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playi
     drawText(19 * uiScale, 7 * uiScale, "Open", 0xFFFFFF, uiScale);
 
     int state = SDL_AtomicGet(&loadState);
-    char line[512];
-    if (state == 1) {
-        drawLoadProgress(uiScale, barH);
-    } else if (app->song) {
-        double frac = app->shownPos / app->song->lengthSec;
-        if (frac < 0.0) frac = 0.0;
-        if (frac > 1.0) frac = 1.0;
-        drawProgressSpan(uiScale, barH, 0.0, frac, 0x2B3A5C);
-
-        int bucket = (int)(app->shownPos * 100.0);
-        if (bucket < 0) bucket = 0;
-        if (bucket >= app->song->numCumBuckets) bucket = app->song->numCumBuckets - 1;
-        uint64_t passed = app->song->cumNotes[bucket];
-        uint64_t nps = passed - app->song->cumNotes[bucket > 100 ? bucket - 100 : 0];
-
-        char passedStr[32], totalStr[32], npsStr[32];
-        formatWithCommas(passed, passedStr);
-        formatWithCommas(app->song->totalNotes, totalStr);
-        formatWithCommas(nps, npsStr);
-
-        int curSec = app->shownPos < 0.0 ? 0 : (int)app->shownPos;
-        int lenSec = (int)app->song->lengthSec;
-        snprintf(line, sizeof line, "%s %d:%02d / %d:%02d   Notes %s / %s   NPS %s",
-                 playing ? ">" : "||",
-                 curSec / 60, curSec % 60,
-                 lenSec / 60, lenSec % 60,
-                 passedStr, totalStr, npsStr);
-        drawText(78 * uiScale, 7 * uiScale, line, 0xFFFFFF, uiScale);
-
+    if (app->song) {
+        drawPlaybackBar(app, uiScale, barH, playing);
         drawStats(app, uiScale, barH);
-    } else {
+    } else if (state != 1) {
         drawText(78 * uiScale, 7 * uiScale,
                  "Drop a .mid file on this window, or either press the letter o capital, try it for yourself :D",
                  0xFFFFFF, uiScale);
@@ -732,38 +828,25 @@ static void drawHudOverlay(const AppState *app, int uiScale, int barH, int playi
     drawRect(canvas.width - 130 * uiScale, barH + 4 * uiScale, 124 * uiScale, 22 * uiScale, 0x2D3446);
     drawText(canvas.width - 120 * uiScale, barH + 7 * uiScale, "Add your SF!", 0xFFFFFF, uiScale);
 
-    if (!app->song && state != 1) {
-        drawText(canvas.width / 2 - 14 * 12 * uiScale, canvas.height / 4 - 90 * uiScale,
-                 "A+ MIDI Player", 0xFFFFFF, 3 * uiScale);
-        const char *msg = "Runs about 1 billion notes! (this depends on ram), try a black mid file!";
-        drawText(canvas.width / 2 - (int)strlen(msg) * 8 * uiScale, canvas.height / 4 - 36 * uiScale,
-                 msg, 0xFFC94D, 2 * uiScale);
+    /* the boxes in the middle, stacked below the stats and buttons */
+    int idle = !app->song && state != 1;
+    int gap = 8 * uiScale;
+    int y = barH + (idle ? 30 : 40 + NUM_STAT_ROWS * STAT_ROW_H) * uiScale;
+    if (idle) {
+        int titleY = canvas.height / 4 - 100 * uiScale;
+        y = drawTitleBox(uiScale, titleY > y ? titleY : y) + gap;
+    } else if (y < canvas.height / 4) {
+        y = canvas.height / 4;
     }
-
+    if (app->showHelp || idle) {
+        y = drawHelpBox(uiScale, y) + gap;
+    }
     if (state == 1) {
-        snprintf(line, sizeof line, "Loading... %d%%", loadProgressPercent());
-        drawText(canvas.width / 2 - 60 * uiScale * 2, canvas.height / 2 - 16, line, 0xFFFFFF, 2 * uiScale);
+        drawLoadBox(uiScale, app->showHelp ? y : 0);
     } else if (loadError[0] != '\0') {
-        drawText(canvas.width / 2 - (int)strlen(loadError) * 8 * uiScale, canvas.height / 2,
-                 loadError, 0xFF6B6B, 2 * uiScale);
-    }
-
-    if (app->showHelp || (!app->song && state != 1)) {
-        static const char *HELP_LINES[9] = {
-            "Space  play / pause      R  restart",
-            "Left/Right  skip 5s      Up/Down  note size",
-            "- =  speed               [ ]  volume",
-            "T  colour by channel / track / track+channel",
-            "F or F11  fullscreen     F1  help     Esc  quit",
-            "Play piano: Z S X D C V G B H N J M ,",
-            "PageUp/PageDown  octave   or click keys",
-            "; '  silent-note limit     P  drums",
-            "I  dim silent notes     L  voices per key (pool = 128 x)"
-        };
-        for (int i = 0; i < 9; i++) {
-            drawText(canvas.width / 2 - 160 * uiScale, canvas.height / 4 + i * 22 * uiScale,
-                     HELP_LINES[i], 0xC9D1E0, uiScale);
-        }
+        int w = textWidth(loadError, 2 * uiScale) + 24 * uiScale;
+        drawPanel((canvas.width - w) / 2, y, w, 48 * uiScale, 0xFF6B6B, uiScale);
+        drawTextCentered(y + 8 * uiScale, loadError, 0xFF6B6B, 2 * uiScale);
     }
 }
 

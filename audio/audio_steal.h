@@ -50,6 +50,17 @@ static float regionRemainingEnergy(const struct tsf_voice *voice) {
 }
 
 /* Perceptual remaining loudness across all valid regions of a slot. */
+static inline void prefetchSlotVoice(const VoiceSlot *slot) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(&audioEngine.voiceTiming[slot->voiceIndices[0]]);
+    const struct tsf_voice *voice = &audioEngine.soundFont->voices[slot->voiceIndices[0]];
+    __builtin_prefetch(&voice->sourceSamplePosition);
+    __builtin_prefetch(&voice->ampenv);
+#else
+    (void)slot;
+#endif
+}
+
 static float computeSlotLevel(VoiceSlot *slot) {
     if (slot->levelBlock == (int)audioEngine.blockSerial) {
         return slot->cachedLevel;
@@ -108,10 +119,10 @@ static inline void keyRingSwapHeap(KeyVoiceRing *ring, int a, int b) {
 }
 
 static void keyRingSiftUp(KeyVoiceRing *ring, int idx) {
-    float prio = computeSlotPriority(&ring->slots[ring->heap[idx]]);
+    float prio = ring->prio[ring->heap[idx]];
     while (idx > 0) {
         int parent = (idx - 1) >> 1;
-        if (computeSlotPriority(&ring->slots[ring->heap[parent]]) <= prio) {
+        if (ring->prio[ring->heap[parent]] <= prio) {
             break;
         }
         keyRingSwapHeap(ring, idx, parent);
@@ -121,15 +132,15 @@ static void keyRingSiftUp(KeyVoiceRing *ring, int idx) {
 
 static void keyRingSiftDown(KeyVoiceRing *ring, int idx) {
     int count = ring->heapLen;
-    float prio = computeSlotPriority(&ring->slots[ring->heap[idx]]);
+    float prio = ring->prio[ring->heap[idx]];
     for (;;) {
         int child = (idx << 1) + 1;
         if (child >= count) {
             break;
         }
-        float childPrio = computeSlotPriority(&ring->slots[ring->heap[child]]);
+        float childPrio = ring->prio[ring->heap[child]];
         if (child + 1 < count) {
-            float rightPrio = computeSlotPriority(&ring->slots[ring->heap[child + 1]]);
+            float rightPrio = ring->prio[ring->heap[child + 1]];
             if (rightPrio < childPrio) {
                 childPrio = rightPrio;
                 child++;
@@ -150,7 +161,11 @@ static void keyRingEnsureHeap(KeyVoiceRing *ring) {
     ring->heapLen = ring->count;
     ring->heapBlock = (int)audioEngine.blockSerial;
     for (int i = 0; i < ring->count; i++) {
+        if (i + 8 < ring->count) {
+            prefetchSlotVoice(&ring->slots[i + 8]);
+        }
         (void)computeSlotLevel(&ring->slots[i]);
+        ring->prio[i] = computeSlotPriority(&ring->slots[i]);
         ring->heap[i] = (uint16_t)i;
         ring->heapPos[i] = (uint16_t)i;
     }
@@ -164,6 +179,7 @@ static inline void keyRingHeapUpdate(KeyVoiceRing *ring, int slotIdx) {
         return;
     }
     int heapIdx = ring->heapPos[slotIdx];
+    ring->prio[slotIdx] = computeSlotPriority(&ring->slots[slotIdx]);
     keyRingSiftUp(ring, heapIdx);
     keyRingSiftDown(ring, ring->heapPos[slotIdx]);
 }
@@ -173,6 +189,7 @@ static inline void keyRingHeapPush(KeyVoiceRing *ring, int slotIdx) {
         return;
     }
     int heapIdx = ring->heapLen++;
+    ring->prio[slotIdx] = computeSlotPriority(&ring->slots[slotIdx]);
     ring->heap[heapIdx] = (uint16_t)slotIdx;
     ring->heapPos[slotIdx] = (uint16_t)heapIdx;
     keyRingSiftUp(ring, heapIdx);
@@ -196,6 +213,7 @@ static void keyRingSwapRemove(KeyVoiceRing *ring, int pick) {
             int tailHeapPos = ring->heapPos[tail];
             ring->heap[tailHeapPos] = (uint16_t)pick;
             ring->heapPos[pick] = (uint16_t)tailHeapPos;
+            ring->prio[pick] = ring->prio[tail];
         }
         if (ring->lastSlotIndex == tail) {
             ring->lastSlotIndex = pick;
@@ -289,6 +307,9 @@ static void fuseQuietReleasedSlots(int key) {
     int second = -1;
     for (int i = 0; i < ring->count; i++) {
         VoiceSlot *slot = &ring->slots[i];
+        if (i + 8 < ring->count) {
+            prefetchSlotVoice(&ring->slots[i + 8]);
+        }
         if (!slot->isReleasing) {
             continue;
         }
@@ -528,35 +549,29 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
 static void tendKeySlots(int key, double cutoffSec, int releaseAll) {
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
     int kept = 0;
-    int removed = 0;
+    ring->heapBlock = -1; /* no more notes of this block follow */
     for (int i = 0; i < ring->count; i++) {
         VoiceSlot *slot = &ring->slots[i];
         if (!slot->isReleasing) {
             if (releaseAll) {
                 slotReleaseAt(slot, 0);
-                keyRingHeapUpdate(ring, i);
             } else if (slot->endSec <= cutoffSec) {
                 const ChannelState *ch = &audioEngine.channels[slot->channel];
                 if (ch->sustain) {
                     slot->sustainHeld = 1;
                 } else if (!slot->sostenutoHeld) {
                     slotReleaseAt(slot, blockSampleOffset(slot->endSec));
-                    keyRingHeapUpdate(ring, i);
                 }
             }
         }
         if (slotIsAlive(slot)) {
             if (kept != i) {
                 ring->slots[kept] = *slot;
-                removed = 1;
             }
             kept++;
-        } else {
-            removed = 1;
         }
     }
-    if (removed) {
-        ring->heapBlock = -1;
+    if (kept != ring->count) {
         ring->lastSlotIndex = kept - 1;
     }
     ring->count = kept;
@@ -639,6 +654,10 @@ static void kickVoiceSlot(int key, VoiceSlot *slot, int offset, float amp) {
             vt->kickFirst = slot->kickFirst;
             vt->kickCount = slot->kickCount;
         }
+    }
+    KeyVoiceRing *ring = &audioEngine.keyRings[key];
+    if (ring->heapBlock == (int)audioEngine.blockSerial) {
+        ring->prio[slot - ring->slots] = computeSlotPriority(slot);
     }
     audioEngine.keyMergedCount[key]++;
     addExciterHit(key, offset, amp);
@@ -901,9 +920,10 @@ static void advanceSongBlock(int frames) {
     applyMidiEventsUpTo(eventLimit);
 
     audioEngine.numIngestKeys = 0;
-    int needParallel = 0, sounding = 0;
+    int needParallel = 0, sounding = 0, soundingKeys = 0;
     for (int key = 0; key < 128; key++) {
         sounding += audioEngine.activeVoiceCount[key];
+        soundingKeys += audioEngine.activeVoiceCount[key] > 0;
         const KeyTrack *kt = &audioEngine.song->keys[key];
         uint32_t nextIdx = audioEngine.nextNoteIndex[key];
         int hasEvents = (nextIdx < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx)->startSec < audioEngine.blockEventLimit);
@@ -920,9 +940,12 @@ static void advanceSongBlock(int frames) {
         }
     }
 
-    if (audioEngine.numIngestKeys > 0) {
-        /* many new notes, or so many sounding ones that going through their slots alone takes a large part of the block */
-        if (audioEngine.numWorkers > 0 && (needParallel || sounding >= INGEST_PAR_VOICES) && audioEngine.numIngestKeys >= 4) {
+    if (audioEngine.soundFont && audioEngine.voicesPerKey && sounding >= INGEST_PAR_VOICES && soundingKeys >= SPLIT_KEYS_BELOW) {
+        for (int i = 0; i < audioEngine.numIngestKeys; i++) {
+            audioEngine.keyNotesPending[audioEngine.ingestKeys[i]] = 1;
+        }
+    } else if (audioEngine.numIngestKeys > 0) {
+        if (audioEngine.numWorkers > 0 && needParallel && audioEngine.numIngestKeys >= 4) {
             publishWork(WORK_INGEST, audioEngine.numIngestKeys, audioEngine.numWorkers);
             uint64_t ticket;
             int numDone = runParallelIngest(claimWork(&ticket));

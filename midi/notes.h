@@ -72,6 +72,17 @@ static inline int tempoSegmentForTick(const TempoSegment *segments, int count, u
     return lo;
 }
 
+/* The same for a tick in or after segment `from`, fast if it is not far after it: songs may have hundreds of thousands of tempo changes. */
+static inline int tempoSegmentAhead(const TempoSegment *segments, int count, int from, uint32_t tick) {
+    int step = 1;
+    while (from + step < count && segments[from + step].tick <= tick) {
+        from += step;
+        step *= 2;
+    }
+    int end = from + step < count ? from + step : count;
+    return from + tempoSegmentForTick(segments + from, end - from, tick);
+}
+
 static inline double tempoTicksToSec(const TempoSegment *segments, int count, uint32_t tick) {
     int segIdx = tempoSegmentForTick(segments, count, tick);
     const TempoSegment *seg = &segments[segIdx];
@@ -365,21 +376,18 @@ static inline uint32_t keyBlockCount(const KeyTrack *key) {
 /* Ticks to seconds. *segIdx must not be past the tick's segment and moves along with ascending ticks. */
 static inline Note noteFromTicks(const TempoSegment *segments, int numSegments, int *segIdx,
                                  uint32_t tick, uint32_t durTicks, uint32_t attr) {
-    int s = *segIdx;
-    while (s + 1 < numSegments && segments[s + 1].tick <= tick) {
-        s++;
-    }
+    int s = tempoSegmentAhead(segments, numSegments, *segIdx, tick);
     *segIdx = s;
 
     const TempoSegment *seg = &segments[s];
     double startSec = seg->sec + (double)(tick - seg->tick) * seg->secPerTick;
     uint32_t endTick = tick + durTicks;
-    double endSec;
-    if (endTick >= tick && (s + 1 >= numSegments || endTick < segments[s + 1].tick)) {
-        endSec = seg->sec + (double)(endTick - seg->tick) * seg->secPerTick;
-    } else {
-        endSec = tempoTicksToSec(segments, numSegments, endTick);
+    if (endTick >= tick) {
+        seg = &segments[tempoSegmentAhead(segments, numSegments, s, endTick)];
+    } else { /* wrapped around */
+        seg = &segments[tempoSegmentForTick(segments, numSegments, endTick)];
     }
+    double endSec = seg->sec + (double)(endTick - seg->tick) * seg->secPerTick;
     double durMs = (endSec - startSec) * 1000.0;
     uint32_t quantizedMs = (durMs >= NOTE_DURATION_MAX) ? NOTE_DURATION_MAX : (uint32_t)(durMs + 0.5);
     if (quantizedMs == 0 && durTicks > 0) {

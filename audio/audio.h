@@ -370,6 +370,9 @@ static void audioInitCore(int numWorkers) {
         audioEngine.synthKeyGain[k] = (k < 48) ? 1.2f : (k > 84) ? 0.6f : 1.f;
     }
 
+#if defined(TSF_HAVE_AVX2_DISPATCH)
+    tsf_has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"); /* before several threads ask for it */
+#endif
     if (numWorkers > MAXWORK) {
         numWorkers = MAXWORK;
     }

@@ -247,11 +247,125 @@ static void renderVoiceWithEvents(int workerId, int key, struct tsf_voice *voice
     }
 }
 
+#if defined(TSF_HAVE_LANES)
+/* Output of the one-pole lowpass y += (1 - a) (x - y) for 8 samples, built up in 3 steps from (1 - a) x. last: its output before them; updated. powers: a^1 to a^8. */
+TSF_AVX2_INLINE __m256 onePole8(__m256 x, __m256 powers, __m256 *last) {
+    const __m256 zero = _mm256_setzero_ps();
+    x = _mm256_fmadd_ps(_mm256_blend_ps(_mm256_permutevar8x32_ps(x, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)), zero, 0x01), _mm256_permutevar8x32_ps(powers, _mm256_setzero_si256()), x);
+    x = _mm256_fmadd_ps(_mm256_blend_ps(_mm256_permutevar8x32_ps(x, _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5)), zero, 0x03), _mm256_permutevar8x32_ps(powers, _mm256_set1_epi32(1)), x);
+    x = _mm256_fmadd_ps(_mm256_permute2f128_ps(x, x, 0x08), _mm256_permutevar8x32_ps(powers, _mm256_set1_epi32(3)), x);
+    x = _mm256_fmadd_ps(*last, powers, x);
+    *last = _mm256_permutevar8x32_ps(x, _mm256_set1_epi32(7));
+    return x;
+}
+
+TSF_AVX2_INLINE __m256 powersOf(float a) {
+    float p[8];
+    p[0] = a;
+    for (int i = 1; i < 8; i++) {
+        p[i] = p[i - 1] * a;
+    }
+    return _mm256_loadu_ps(p);
+}
+
+/* applyKeyCoalesceDsp for dense passages: 8 samples at a time, with the strength of the decorrelator updated once per 8 samples. */
+TSF_AVX2_FN static void applyKeyCoalesceDspFast(int key, const float *keyL, const float *keyR, float *outL, float *outR, int frames) {
+    float line[SPREAD_LEN + BLOCK]; /* the ring from its oldest sample on, then this block */
+    float *ring = audioEngine.spreadBuf[key];
+    int ringIdx = audioEngine.spreadIdx[key];
+    int tapDelay = 43 + ((key * 17) % 137);
+    memcpy(line, ring + ringIdx, (size_t)(SPREAD_LEN - ringIdx) * sizeof(float));
+    memcpy(line + SPREAD_LEN - ringIdx, ring, (size_t)ringIdx * sizeof(float));
+
+    const NoteKick *hits = audioEngine.exciterHits[key];
+    int numHits = audioEngine.numExciterHits[key];
+    int hitIdx = 0;
+    float transEnv = audioEngine.transEnv[key];
+    float spread = audioEngine.keySpread[key];
+    float target = audioEngine.keySpreadTarget[key];
+    const __m256 transPowers = powersOf(0.82f);
+    const __m256 spreadPowers = powersOf(0.55f);
+    const __m256 envPowers = powersOf(0.978f);
+    __m256 transLP = _mm256_set1_ps(audioEngine.transLP[key]);
+    __m256 spreadLP = _mm256_set1_ps(audioEngine.keySpreadLP[key]);
+
+    for (int i = 0; i < frames; i += 8) {
+        __m256 l = _mm256_loadu_ps(keyL + i);
+        __m256 r = _mm256_loadu_ps(keyR + i);
+        __m256 mid = _mm256_mul_ps(_mm256_add_ps(l, r), _mm256_set1_ps(0.5f));
+
+        int hit = hitIdx < numHits && hits[hitIdx].offset < i + 8;
+        if (hit || transEnv > 1e-5f) {
+            __m256 env;
+            if (hit) {
+                float e[8];
+                for (int k = 0; k < 8; k++) {
+                    for (; hitIdx < numHits && hits[hitIdx].offset <= i + k; hitIdx++) {
+                        transEnv += hits[hitIdx].amp;
+                        if (transEnv > 1.f) {
+                            transEnv = 1.f;
+                        }
+                    }
+                    e[k] = transEnv;
+                    transEnv *= 0.978f;
+                }
+                env = _mm256_loadu_ps(e);
+            } else {
+                env = _mm256_mul_ps(envPowers, _mm256_set1_ps(transEnv * (1.f / 0.978f)));
+                transEnv *= 0.8369655f; /* 0.978^8 */
+            }
+            __m256 before = transLP;
+            __m256 lp = onePole8(_mm256_mul_ps(mid, _mm256_set1_ps(0.18f)), transPowers, &transLP);
+            before = _mm256_blend_ps(_mm256_permutevar8x32_ps(lp, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)), before, 0x01);
+            __m256 exc = _mm256_mul_ps(_mm256_mul_ps(_mm256_sub_ps(mid, before), env), _mm256_set1_ps(0.22f));
+            l = _mm256_add_ps(l, exc);
+            r = _mm256_add_ps(r, exc);
+            mid = _mm256_add_ps(mid, exc);
+        } else {
+            transEnv = 0.f;
+            transLP = _mm256_mul_ps(transLP, _mm256_set1_ps(0.6634204f)); /* 0.95^8 */
+        }
+
+        _mm256_storeu_ps(line + SPREAD_LEN + i, mid);
+        if (target > spread) {
+            spread += (target - spread) * 0.0315544f; /* 1 - (1 - 0.004)^8 */
+        }
+        if (spread > 0.001f) {
+            __m256 delayed = _mm256_loadu_ps(line + SPREAD_LEN + i - tapDelay);
+            __m256 side = onePole8(_mm256_mul_ps(delayed, _mm256_set1_ps(0.45f)), spreadPowers, &spreadLP);
+            side = _mm256_mul_ps(side, _mm256_set1_ps(0.28f * spread));
+            l = _mm256_add_ps(l, side);
+            r = _mm256_sub_ps(r, side);
+            spread *= 0.9993602f; /* 0.99992^8 */
+        } else {
+            spread = 0.f;
+            spreadLP = _mm256_setzero_ps();
+        }
+        _mm256_storeu_ps(outL + i, _mm256_add_ps(_mm256_loadu_ps(outL + i), l));
+        _mm256_storeu_ps(outR + i, _mm256_add_ps(_mm256_loadu_ps(outR + i), r));
+    }
+
+    memcpy(ring, line + frames, SPREAD_LEN * sizeof(float));
+    audioEngine.spreadIdx[key] = 0;
+    audioEngine.transEnv[key] = transEnv;
+    audioEngine.transLP[key] = _mm256_cvtss_f32(transLP);
+    audioEngine.keySpread[key] = spread;
+    audioEngine.keySpreadLP[key] = _mm256_cvtss_f32(spreadLP);
+    audioEngine.keySpreadTarget[key] = 0.f;
+}
+#endif
+
 /* Per-key post-pass when notes were coalesced/kicked:
  *  1. 1-pole high-pass transient exciter for crisp re-strike sensation.
  *  2. Mid/side Haas stereo decorrelator (+side L, -side R -> zero mono cancellation). */
 static void applyKeyCoalesceDsp(int key, const float *keyL, const float *keyR,
                                 float *outL, float *outR, int frames) {
+#if defined(TSF_HAVE_LANES)
+    if (audioEngine.dense && tsf_has_avx2 > 0 && frames % 8 == 0) {
+        applyKeyCoalesceDspFast(key, keyL, keyR, outL, outR, frames);
+        return;
+    }
+#endif
     float transEnv = audioEngine.transEnv[key];
     float transLP = audioEngine.transLP[key];
     const NoteKick *hits = audioEngine.exciterHits[key];
@@ -345,6 +459,59 @@ static int renderVoiceInLanes(int key, int vi, struct tsf_lanes *lanes, int fram
     return 1;
 }
 
+#if defined(TSF_HAVE_LANES)
+/* Whether nothing happens to the voice in this block: no start, stop, restart, kick or fade. */
+TSF_AVX2_INLINE int voiceIsUneventful(const VoiceTiming *vt) {
+    /* startOffset 0, stopOffset -1, kickCount 0 and retrigHead -1, fresh 0, -, quickFade 0 */
+    const __m256i expected = _mm256_setr_epi32(0, -1, (int)0xFFFF0000u, 0, 0, 0, 0, 0);
+    const __m256i relevant = _mm256_setr_epi32(-1, -1, -1, 0xFF, 0, -1, 0, 0);
+    return _mm256_testz_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *)vt), expected), relevant);
+}
+
+/* The voices of a dense key that just go on playing, in groups of 8. The others stay in `rest`; returns their number. */
+TSF_AVX2_FN static int renderSteadyVoices(int key, struct tsf_lanes *lanes, const int *activeList, int count, int frames, int *loopBudget, int *rest) {
+    int first = key * audioEngine.voicesPerKey;
+    int numRest = 0;
+    int numPending = 0;
+    int pending[TSF_STEADY] = {0};
+    struct tsf_voice *voices[TSF_STEADY];
+    for (int j = 0; j < count; j++) {
+        if (j + 12 < count && audioEngine.voiceLoop[first + activeList[j + 12]].group < 0) { /* the voice pool is larger than L2 in dense passages and visited in list order */
+            const char *ahead = (const char *)&audioEngine.soundFont->voices[first + activeList[j + 12]];
+            __builtin_prefetch(ahead, 1);
+            __builtin_prefetch(ahead + 64, 1);
+            __builtin_prefetch(&audioEngine.voiceTiming[first + activeList[j + 12]], 1);
+        }
+        int vi = first + activeList[j];
+        if (audioEngine.voiceLoop[vi].group < 0) { /* otherwise its group is rendered instead */
+            struct tsf_voice *voice = &audioEngine.soundFont->voices[vi];
+            if (!voiceIsUneventful(&audioEngine.voiceTiming[vi]) || voice->playingPreset == -1) {
+                rest[numRest++] = activeList[j];
+            } else {
+                pending[numPending] = activeList[j];
+                voices[numPending++] = voice;
+            }
+        }
+        if (numPending == TSF_STEADY || (j == count - 1 && numPending > 0)) {
+            for (int i = numPending; i < TSF_STEADY; i++) {
+                voices[i] = voices[0];
+            }
+            int done = tsf_bus_add_steady(audioEngine.soundFont, lanes, voices, (1 << numPending) - 1, frames);
+            for (int i = 0; i < numPending; i++) {
+                vi = first + pending[i];
+                if (!(done & (1 << i))) {
+                    rest[numRest++] = pending[i];
+                } else if ((int32_t)(audioEngine.renderSerial - audioEngine.voiceLoop[vi].retryAt) >= 0) {
+                    loopTryMerge(key, vi, loopBudget);
+                }
+            }
+            numPending = 0;
+        }
+    }
+    return numRest;
+}
+#endif
+
 /* Renders work items from an already claimed one on, mixing into out; returns the number of items done. */
 static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR) {
     float *mono = audioEngine.monoBuf[workerId];
@@ -356,8 +523,18 @@ static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR)
     uint64_t ticket;
     for (; workIdx >= 0; workIdx = claimWork(&ticket)) {
         numDone++;
-        const RenderWorkItem *item = &audioEngine.workItems[workIdx];
+        RenderWorkItem *item = &audioEngine.workItems[workIdx];
         int key = item->key;
+        if (item->advance) {
+            advanceKeyNotes(key);
+            audioEngine.keyReclaimed[key] = 0;
+            item->end = audioEngine.activeVoiceCount[key];
+            if (item->end == 0) {
+                keyBanks[key].count = 0;
+                loopClearKey(key);
+                continue;
+            }
+        }
         int first = key * audioEngine.voicesPerKey;
         const int *activeList = audioEngine.activeVoiceList[key];
         const NoteKick *keyKicks = audioEngine.kicks[key];
@@ -401,9 +578,19 @@ static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR)
             loopRenderKey(key, lanes, frames, dstL, dstR);
         }
         int loopBudget = LOOP_BUDGET;
-        for (int j = item->begin; j < item->end; j++) {
+        int begin = item->begin;
+        int end = item->end;
+#if defined(TSF_HAVE_LANES)
+        int rest[2 * MAXL * MAXR + 64];
+        if (lanes->bank && tsf_has_avx2 > 0 && !audioEngine.soundFont->floatSamples && audioEngine.soundFont->outSampleRate >= 40000.f &&
+            frames <= TSF_LANES_MAXN && frames % TSF_LANES_FX == 0) {
+            end = renderSteadyVoices(key, lanes, activeList, end, frames, &loopBudget, rest);
+            activeList = rest;
+        }
+#endif
+        for (int j = begin; j < end; j++) {
 #if defined(__GNUC__) || defined(__clang__)
-            if (j + 4 < item->end && audioEngine.voiceLoop[first + activeList[j + 4]].group < 0) { /* the voice pool is larger than L2 in dense passages and visited in list order */
+            if (j + 4 < end && audioEngine.voiceLoop[first + activeList[j + 4]].group < 0) { /* the voice pool is larger than L2 in dense passages and visited in list order */
                 int ahead = first + activeList[j + 4];
                 for (size_t line = 0; line < offsetof(struct tsf_voice, playingKey); line += 64) {
                     __builtin_prefetch((const char *)&audioEngine.soundFont->voices[ahead] + line, 1);
@@ -536,11 +723,17 @@ static void updateDensePrecision(int totalVoices) {
 static void renderAllVoices(float *outStereo, int frames) {
     int totalVoices = 0;
     int activeKeys = 0;
+    int notesPending = 0;
     audioEngine.numWorkItems = 0;
     audioEngine.renderFrames = frames;
     audioEngine.renderSerial++;
 
     for (int key = 0; key < 128; key++) {
+        if (audioEngine.keyNotesPending[key]) { /* voices as of the last block; finished ones are returned with the notes */
+            totalVoices += audioEngine.activeVoiceCount[key];
+            notesPending = 1;
+            continue;
+        }
         if (!audioEngine.keyReclaimed[key]) {
             reclaimKeyVoices(key);
         }
@@ -555,18 +748,20 @@ static void renderAllVoices(float *outStereo, int frames) {
         }
     }
 
-    int splitKeys = (audioEngine.numWorkers > 0 && activeKeys < SPLIT_KEYS_BELOW);
+    int splitKeys = (audioEngine.numWorkers > 0 && !notesPending && activeKeys < SPLIT_KEYS_BELOW);
     audioEngine.splitKeys = splitKeys;
     for (int key = 0; key < 128; key++) {
         int count = audioEngine.activeVoiceCount[key];
-        if (count == 0) {
+        int advance = audioEngine.keyNotesPending[key];
+        audioEngine.keyNotesPending[key] = 0;
+        if (count == 0 && !advance) {
             continue;
         }
         if (splitKeys) {
             loopTendKey(key); /* otherwise done by the thread that renders the key */
         }
         if (!splitKeys || count <= VCHUNK) {
-            audioEngine.workItems[audioEngine.numWorkItems++] = (RenderWorkItem){ key, 0, count, 1 };
+            audioEngine.workItems[audioEngine.numWorkItems++] = (RenderWorkItem){ .key = key, .begin = 0, .end = count, .advance = advance, .singleOwner = 1 };
             continue;
         }
         int maxWork = MAXWORKITEMS - 1 - (127 - key);
@@ -575,7 +770,7 @@ static void renderAllVoices(float *outStereo, int frames) {
             if (e > count || audioEngine.numWorkItems >= maxWork) {
                 e = count;
             }
-            audioEngine.workItems[audioEngine.numWorkItems++] = (RenderWorkItem){ key, b, e, 0 };
+            audioEngine.workItems[audioEngine.numWorkItems++] = (RenderWorkItem){ .key = key, .begin = b, .end = e };
             if (e == count) {
                 break;
             }

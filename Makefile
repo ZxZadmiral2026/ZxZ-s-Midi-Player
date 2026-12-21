@@ -35,8 +35,8 @@ WINCC   := $(shell command -v x86_64-w64-mingw32-gcc 2>/dev/null || echo python3
 
 windows: APlusMidiPlayer.exe
 APlusMidiPlayer.exe: $(SRC) $(WINSDL)/lib/libSDL2.a
-	$(WINCC) $(CFLAGS) -s main.c -o $@ -I$(WINSDL)/include/SDL2 $(WINSDL)/lib/libSDL2main.a $(WINSDL)/lib/libSDL2.a \
-	  -Wl,--subsystem,windows -lmingw32 -lm -ldinput8 -ldxguid -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 \
+	$(WINCC) $(CFLAGS) -s main.c -o $@ -I$(WINSDL)/include/SDL2 -lmingw32 $(WINSDL)/lib/libSDL2main.a $(WINSDL)/lib/libSDL2.a \
+	  -Wl,--subsystem,windows -lm -ldinput8 -ldxguid -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 \
 	  -lshell32 -lsetupapi -lversion -luuid -lcomdlg32 -ladvapi32
 $(WINSDL)/lib/libSDL2.a:
 	mkdir -p SDL2-win && curl -fL https://github.com/libsdl-org/SDL/releases/download/release-$(SDL_VER)/SDL2-devel-$(SDL_VER)-mingw.tar.gz | tar xz -C SDL2-win

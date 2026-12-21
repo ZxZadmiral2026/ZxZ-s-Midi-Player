@@ -7,6 +7,7 @@
 
 #include <SDL.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__GLIBC__)
@@ -30,7 +31,28 @@ static uint8_t loadSlicePart[LOAD_SLICES];
 static SDL_atomic_t loadSlicesRead;
 static SDL_atomic_t loadSlicesMerged;
 
+/* What the loader is doing, for the status line. */
+typedef enum {
+    LOAD_OPENING,
+    LOAD_READING_HEADER,
+    LOAD_FINDING_TRACK,
+    LOAD_PARSING_TRACK,
+    LOAD_TEMPO_MAP,
+    LOAD_MERGING_EVENTS,
+    LOAD_MERGING_NOTES,
+    LOAD_FINISHING
+} LoadStage;
+
+static SDL_atomic_t loadStage;
+static SDL_atomic_t loadTrackNumber;    /* being parsed, from 1 */
+static SDL_atomic_t loadTracksDeclared; /* by the MThd chunk; may be wrong */
+static SDL_atomic_t loadKeyNumber;      /* whose notes are being merged, from 1 */
+
 static void loadProgressReset(void) {
+    SDL_AtomicSet(&loadStage, LOAD_OPENING);
+    SDL_AtomicSet(&loadTrackNumber, 0);
+    SDL_AtomicSet(&loadTracksDeclared, 0);
+    SDL_AtomicSet(&loadKeyNumber, 0);
     SDL_AtomicSet(&loadSlicesRead, 0);
     SDL_AtomicSet(&loadSlicesMerged, 0);
 }
@@ -49,6 +71,41 @@ static void loadProgressRead(Sint64 filePos, Sint64 fileSize, int part) {
 
 static int loadProgressPercent(void) {
     return (SDL_AtomicGet(&loadSlicesRead) + SDL_AtomicGet(&loadSlicesMerged)) * 100 / (2 * LOAD_SLICES);
+}
+
+static void loadStatusText(char *out, size_t size) {
+    int track = SDL_AtomicGet(&loadTrackNumber);
+    int declared = SDL_AtomicGet(&loadTracksDeclared);
+    switch ((LoadStage)SDL_AtomicGet(&loadStage)) {
+    case LOAD_OPENING:
+        snprintf(out, size, "Opening file");
+        break;
+    case LOAD_READING_HEADER:
+        snprintf(out, size, "Reading MThd");
+        break;
+    case LOAD_FINDING_TRACK:
+        snprintf(out, size, "Finding MTrk");
+        break;
+    case LOAD_PARSING_TRACK:
+        if (track <= declared) {
+            snprintf(out, size, "Parsing track %d / %d", track, declared);
+        } else {
+            snprintf(out, size, "Parsing track %d", track);
+        }
+        break;
+    case LOAD_TEMPO_MAP:
+        snprintf(out, size, "Post-processing: tempo map");
+        break;
+    case LOAD_MERGING_EVENTS:
+        snprintf(out, size, "Post-processing: merging controller events");
+        break;
+    case LOAD_MERGING_NOTES:
+        snprintf(out, size, "Post-processing: merging notes, key %d / 128", SDL_AtomicGet(&loadKeyNumber));
+        break;
+    case LOAD_FINISHING:
+        snprintf(out, size, "Post-processing: finishing up");
+        break;
+    }
 }
 
 static int isSupportedCC(int cc) {
@@ -372,6 +429,7 @@ static int parseMidiHeader(SDL_RWops *file, Sint64 fileSize, Sint64 *trackPosOut
         strcpy(loadError, "Bad MIDI header");
         return 0;
     }
+    SDL_AtomicSet(&loadTracksDeclared, (int)readBigEndian(header + 10, 2));
     *trackPosOut = pos + 8 + (Sint64)readBigEndian(header + 4, 4);
     *divisionOut = division;
     return 1;
@@ -716,6 +774,7 @@ static int finalizeNotes(Song *song, MidiParseState *state) {
     for (int k = 0; k < 128; k++) {
         KeyTrack *key = &song->keys[k];
         KeyLoader *loader = &state->keys[k];
+        SDL_AtomicSet(&loadKeyNumber, k + 1);
         if (key->len > 0) {
             if (++nextSerial == 0) {
                 nextSerial = 1;
@@ -734,6 +793,7 @@ static int finalizeNotes(Song *song, MidiParseState *state) {
         SDL_AtomicSet(&loadSlicesMerged, (int)((double)mergedNotes / (double)song->totalNotes * LOAD_SLICES));
     }
 
+    SDL_AtomicSet(&loadStage, LOAD_FINISHING);
     song->numCumBuckets = (int)(song->lengthSec * 100.0f) + 2;
     if (!noteHistogramReach(&hist, (uint32_t)song->numCumBuckets)) {
         free(hist.counts);
@@ -754,6 +814,7 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
     Sint64 fileSize = SDL_RWsize(file);
     Sint64 pos = 0;
     int division = 0;
+    SDL_AtomicSet(&loadStage, LOAD_READING_HEADER);
     if (!parseMidiHeader(file, fileSize, &pos, &division)) {
         return 0;
     }
@@ -773,6 +834,7 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
         goto outOfMemory;
     }
 
+    SDL_AtomicSet(&loadStage, LOAD_FINDING_TRACK);
     while (pos + 8 <= fileSize) {
         uint8_t chunkHeader[8];
         if (SDL_RWseek(file, pos, RW_SEEK_SET) < 0 || !readAllBytes(file, chunkHeader, 8)) {
@@ -787,8 +849,11 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
         pos += (Sint64)chunkLen;
 
         if (!isTrack || chunkLen == 0) {
+            SDL_AtomicSet(&loadStage, LOAD_FINDING_TRACK);
             continue;
         }
+        SDL_AtomicSet(&loadTrackNumber, trackIndex + 1);
+        SDL_AtomicSet(&loadStage, LOAD_PARSING_TRACK);
         reader.ptr = reader.end = reader.buffer;
         reader.unread = chunkLen;
         reader.trackIndex = trackIndex;
@@ -821,14 +886,17 @@ static int parseMidiFile(SDL_RWops *file, Song *song) {
     free(state.openNotes);
     state.openNotes = NULL;
 
+    SDL_AtomicSet(&loadStage, LOAD_TEMPO_MAP);
     song->segments = buildTempoMap(state.tempos, state.numTempos, division, &song->numSegments);
     if (!song->segments) {
         goto outOfMemory;
     }
+    SDL_AtomicSet(&loadStage, LOAD_MERGING_EVENTS);
     int streamsOk = eventStreamsFinalize(song, state.trackEventStreams, state.numTrackStreams, song->segments, song->numSegments);
     free(state.trackEventStreams);
     state.trackEventStreams = NULL;
     state.numTrackStreams = 0;
+    SDL_AtomicSet(&loadStage, LOAD_MERGING_NOTES);
     if (!streamsOk || !finalizeNotes(song, &state)) {
         goto outOfMemory;
     }

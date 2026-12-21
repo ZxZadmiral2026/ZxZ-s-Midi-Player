@@ -440,6 +440,7 @@ struct tsf_region
 	int freqModLFO, modLfoToPitch;
 	float delayVibLFO;
 	int freqVibLFO, vibLfoToPitch;
+	struct { float cutoff, modEnvToCutoff; int end, plain; } steady; /* for tsf_bus_add_steady; plain: neither an LFO nor pitch modulation */
 };
 
 struct tsf_preset
@@ -858,6 +859,9 @@ static int tsf_load_presets(tsf* res, struct tsf_hydra *hydra, unsigned int font
 								zoneRegion.sample_rate = pshdr->sampleRate;
 								if (zoneRegion.end && zoneRegion.end < fontSampleCount) zoneRegion.end++;
 								else zoneRegion.end = fontSampleCount;
+
+								zoneRegion.steady.cutoff = (float)zoneRegion.initialFilterFc; zoneRegion.steady.modEnvToCutoff = (float)zoneRegion.modEnvToFilterFc; zoneRegion.steady.end = (int)zoneRegion.end;
+								zoneRegion.steady.plain = !(zoneRegion.modLfoToPitch || zoneRegion.modEnvToPitch || zoneRegion.vibLfoToPitch || zoneRegion.modLfoToVolume || zoneRegion.modLfoToFilterFc);
 
 								preset->regions[region_index] = zoneRegion;
 								region_index++;
@@ -1802,12 +1806,15 @@ struct tsf_bus
 	float sum[TSF_BUS_GROUPS + 15][16] __attribute__((aligned(64)));
 };
 
+struct tsf_steady_buses { tsf_u64 inc; float panL, panR, QInv; int line; short filterLo, filterHi, lo, hi; }; /* which filters and buses voices with these values go to */
+
 struct tsf_lanes
 {
+	struct tsf_steady_buses steadyBuses[16]; /* by the low bits of the line; inc 0: empty */
 	struct tsf_bus buses[TSF_BUSES]; int numBuses; signed char busHint[TSF_BANK_FILTERS]; /* per filter: the bus found last */
 	tsf_u64 clock; /* samples rendered so far: makes the phase of a bus continue from block to block */
 	struct tsf_bank* bank; /* if set, filtered voices are collected for its filters (tsf_bank_begin / tsf_bank_end) instead of taking a lane */
-	int bankHint; /* the filter found last */
+	signed char bankHint[64]; /* the filters found last, by the top bits of their key */
 	float bankInput[TSF_BANK_FILTERS][TSF_LANES_MAXN] __attribute__((aligned(64)));
 	int count, frames;
 	unsigned int fixed; /* bit per lane: the cutoff is not modulated, the coefficients come from the voice instead of cents[][] */
@@ -2161,7 +2168,7 @@ static int tsf_bank_find(struct tsf_lanes* B, const struct tsf_voice* v, int gri
 	key = (((h[0] * 31u + h[1]) * 2654435761u ^ h[2]) * 2246822519u ^ h[3]) * 3266489917u;
 	#define TSF_BANK_MATCH(I) (F = &bank->filters[I], F->key == key && F->grid == grid && F->panL == v->panFactorLeft && F->panR == v->panFactorRight && \
 		(fixed ? F->lowpass.a0 == lp->a0 && F->lowpass.b1 == lp->b1 && F->lowpass.b2 == lp->b2 : F->lowpass.QInv == lp->QInv))
-	i = B->bankHint;
+	i = B->bankHint[key >> 26];
 	if (i >= bank->count || !TSF_BANK_MATCH(i))
 	{
 		for (i = 0; i < bank->count; i++) if (TSF_BANK_MATCH(i)) break;
@@ -2173,7 +2180,7 @@ static int tsf_bank_find(struct tsf_lanes* B, const struct tsf_voice* v, int gri
 			F->lowpass = *lp; F->lowpass.z1 = F->lowpass.z2 = 0.0f;
 			if (!fixed) tsf_voice_lowpass_setup(&F->lowpass, tsf_cents2Hertz((float)grid * TSF_BANK_CENTS) / B->rate);
 		}
-		B->bankHint = i;
+		B->bankHint[key >> 26] = (signed char)i;
 	}
 	#undef TSF_BANK_MATCH
 	F = &bank->filters[i];
@@ -2319,6 +2326,15 @@ TSF_AVX2_FN static void tsf_bus_rows(float* gain, float* cents, int used, float 
 	}
 }
 
+/* The 4 weights that shift a voice by a fraction of a sample (.32), as pairs for _mm256_madd_epi16 (1.0 = 16384). */
+TSF_AVX2_INLINE void tsf_bus_taps(tsf_u32 fraction, __m256i* taps01, __m256i* taps23)
+{
+	const float d = (float)(fraction >> 8) * (1.0f / 16777216.0f), e = 1.0f - d, q = d * e;
+	const __m128i w = _mm_cvtps_epi32(_mm_mul_ps(_mm_setr_ps(q * (1.0f + e) * (-1.0f / 6.0f), e * (1.0f + 0.5f * q), d * (1.0f + 0.5f * q), q * (1.0f + d) * (-1.0f / 6.0f)), _mm_set1_ps(16384.0f)));
+	const __m256i w16 = _mm256_broadcastsi128_si256(_mm_packs_epi32(w, w));
+	*taps01 = _mm256_shuffle_epi32(w16, 0x00); *taps23 = _mm256_shuffle_epi32(w16, 0x55);
+}
+
 /* Like tsf_bank_add, but takes the voice from its samples, `phase` being its position at sample `start` of the block, and adds it to buses. gain and cents:
    those of its chunks, TSF_BUS_GAINS long, of which it uses `used`. */
 TSF_AVX2_FN static int tsf_bus_add(struct tsf_lanes* B, struct tsf_voice* v, float* gain, const float* cents, int used, const short* input, tsf_u64 phase, tsf_u64 inc, TSF_BOOL looping, int start, int head, TSF_BOOL moving)
@@ -2334,9 +2350,7 @@ TSF_AVX2_FN static int tsf_bus_add(struct tsf_lanes* B, struct tsf_voice* v, flo
 	if (inc > ((tsf_u64)TSF_BUS_RATIO << 32) || (!looping && at + need >= (long long)v->region->end)) return 0;
 	if (moving ? B->bank->count > TSF_BANK_FILTERS - 2 || B->numBuses > TSF_BUSES - 2 : B->numBuses == TSF_BUSES) return 0;
 
-	const float d = (float)((tsf_u32)from >> 8) * (1.0f / 16777216.0f), e = 1.0f - d, q = d * e;
-	const __m128i w = _mm_cvtps_epi32(_mm_mul_ps(_mm_setr_ps(q * (1.0f + e) * (-1.0f / 6.0f), e * (1.0f + 0.5f * q), d * (1.0f + 0.5f * q), q * (1.0f + d) * (-1.0f / 6.0f)), _mm_set1_ps(16384.0f)));
-	const __m256i w16 = _mm256_broadcastsi128_si256(_mm_packs_epi32(w, w)), taps01 = _mm256_shuffle_epi32(w16, 0x00), taps23 = _mm256_shuffle_epi32(w16, 0x55);
+	__m256i taps01, taps23; tsf_bus_taps((tsf_u32)from, &taps01, &taps23);
 	const short* in = input + at;
 	if (at - 1 < first || (looping && at + need - 1 > (long long)v->loopEnd))
 		in = tsf_bus_unroll(copy, input, at - 1, need + 1, first, v->loopStart, looping ? (long long)v->loopEnd : -1) + 1;
@@ -2395,6 +2409,209 @@ TSF_AVX2_FN static int tsf_bus_add(struct tsf_lanes* B, struct tsf_voice* v, flo
 	}
 	v->lowpass.z1 = v->lowpass.z2 = 0.0f;
 	return 1;
+}
+
+/* exp(x) for |x| <= 0.7: within 3e-6 up to 0.35, 2e-4 at the end. */
+TSF_AVX2_INLINE __m256 tsf_exp_small8(__m256 x)
+{
+	const __m256 one = _mm256_set1_ps(1.0f); __m256 y = _mm256_fmadd_ps(x, _mm256_set1_ps(1.0f / 120), _mm256_set1_ps(1.0f / 24));
+	y = _mm256_fmadd_ps(x, y, _mm256_set1_ps(1.0f / 6)); y = _mm256_fmadd_ps(x, y, _mm256_set1_ps(0.5f));
+	return _mm256_fmadd_ps(x, _mm256_fmadd_ps(x, y, one), one);
+}
+
+/* Row i of the result: the i-th of 8 values starting `offset` bytes into each voice. */
+TSF_AVX2_INLINE void tsf_voices_load8x8(struct tsf_voice* const* v, size_t offset, __m256* r)
+{
+	__m256 q[8], s[8];
+	#pragma GCC unroll 4
+	for (int k = 0; k < 4; k++)
+	{
+		const float *a = (const float*)((const char*)v[k] + offset), *b = (const float*)((const char*)v[k + 4] + offset);
+		q[k]     = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(a)), _mm_loadu_ps(b), 1);
+		q[k + 4] = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(a + 4)), _mm_loadu_ps(b + 4), 1);
+	}
+	#pragma GCC unroll 2
+	for (int k = 0; k < 8; k += 4)
+	{
+		s[k] = _mm256_unpacklo_ps(q[k], q[k + 1]); s[k + 1] = _mm256_unpackhi_ps(q[k], q[k + 1]); s[k + 2] = _mm256_unpacklo_ps(q[k + 2], q[k + 3]); s[k + 3] = _mm256_unpackhi_ps(q[k + 2], q[k + 3]);
+		r[k]     = _mm256_shuffle_ps(s[k], s[k + 2], 0x44); r[k + 1] = _mm256_shuffle_ps(s[k], s[k + 2], 0xEE);
+		r[k + 2] = _mm256_shuffle_ps(s[k + 1], s[k + 3], 0x44); r[k + 3] = _mm256_shuffle_ps(s[k + 1], s[k + 3], 0xEE);
+	}
+}
+#define TSF_STEADY 8 /* voices per call */
+typedef char tsf_voice_layout_check[offsetof(struct tsf_voice, loopStart) == 32 && offsetof(struct tsf_voice, ampenv.level) == 60 && offsetof(struct tsf_voice, modenv.samplesUntilNextSegment) == 92 && offsetof(struct tsf_voice, lowpass.active) == 124 ? 1 : -1];
+
+/* The usual voices, 8 at a time and all of their block in one go: whole block, fixed pitch, both envelopes inside a segment, and a cutoff that stays about between two lines of the grid.
+   The gain and the cutoff are taken from the envelopes at every group of a bus instead of from the steps of the effect chunks. `want`: bit per voice to do (the others only have to be readable).
+   Returns the bits of those done; the rest are other voices, left untouched. */
+TSF_AVX2_FN static int tsf_bus_add_steady(tsf* f, struct tsf_lanes* B, struct tsf_voice* const* v, int want, int frames)
+{
+	#define TSF_SET1(X) _mm256_set1_ps(X)
+	#define TSF_INT(X) _mm256_castps_si256(X)
+	#define TSF_BOTH(X, Y) _mm256_and_ps(X, Y)
+	#define TSF_LT(X, Y) _mm256_cmp_ps(X, Y, _CMP_LT_OQ)
+	#define TSF_GTI(X, Y) _mm256_castsi256_ps(_mm256_cmpgt_epi32(X, Y))
+	#define TSF_EACH(I) for (int I = 0; I < TSF_STEADY; I++)
+	const __m256 one = TSF_SET1(1.0f), zero = _mm256_setzero_ps(), absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF)), n = TSF_SET1((float)frames);
+	const __m256i nInt = _mm256_set1_epi32(frames);
+
+	/* positions, and what depends on the pitch only: mostly the same for all voices of a key */
+	tsf_u64 inc[TSF_STEADY], phase[TSF_STEADY], lastInc = 0; int at[TSF_STEADY], groups[TSF_STEADY]; tsf_u32 fraction[TSF_STEADY] __attribute__((aligned(32)));
+	float ratio[TSF_STEADY] __attribute__((aligned(32))), step[TSF_STEADY] __attribute__((aligned(32))), start[TSF_STEADY] __attribute__((aligned(32)));
+	{
+		tsf_u64 busPhase = 0; int busGroups = 0; float r = 1.0f, s = 0.0f, t0 = 0.0f;
+		TSF_EACH(i)
+		{
+			const double pitch = v[i]->pitchRatio, from = v[i]->sourceSamplePosition;
+			if (!(pitch >= 1.0 / 256 && pitch <= TSF_BUS_RATIO && from >= 0.0)) { want &= ~(1 << i); inc[i] = phase[i] = 0; at[i] = groups[i] = 0; fraction[i] = 0; ratio[i] = 1.0f; step[i] = start[i] = 0.0f; continue; }
+			inc[i] = (tsf_u64)(pitch * 4294967296.0); phase[i] = (tsf_u64)(from * 4294967296.0);
+			if (inc[i] != lastInc)
+			{
+				lastInc = inc[i]; busPhase = TSF_BUS_PHASE(B, lastInc); busGroups = (int)((busPhase + (tsf_u64)(frames - 1) * lastInc) >> 32) / 16 + 2; /* as in tsf_bus_find */
+				/* the middle of the first group (its start, for a ramp) in samples of the block, and from there to the next. Half a chunk early: that is how far the steps of the other paths lag behind. */
+				r = (float)pitch; s = 16.0f / r; t0 = ((lastInc < ((tsf_u64)1 << 31) ? 0.0f : 8.0f) - (float)(tsf_u32)busPhase * (1.0f / 4294967296.0f)) / r - 0.5f * TSF_LANES_FX;
+			}
+			const long long shifted = (long long)(phase[i] - busPhase); /* the voice's position at sample 0 of the bus */
+			at[i] = (int)(shifted >> 32); fraction[i] = (tsf_u32)shifted >> 8; groups[i] = busGroups; ratio[i] = r; step[i] = s; start[i] = t0;
+		}
+	}
+	const __m256 steps = _mm256_load_ps(step), starts = _mm256_load_ps(start);
+
+	__m256 A[8], E[8]; tsf_voices_load8x8(v, 32, A); tsf_voices_load8x8(v, 64, E);
+	const __m256i loopStart = TSF_INT(A[0]), loopEnd = TSF_INT(A[1]), flags = TSF_INT(A[6]), segment = _mm256_and_si256(flags, _mm256_set1_epi32(255));
+	const __m256 noteGain = A[2], cutoffBefore = A[5], level = A[7];
+	__m256 q[4];
+	#pragma GCC unroll 4
+	for (int k = 0; k < 4; k++) q[k] = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(&v[k]->region->steady.cutoff)), _mm_loadu_ps(&v[k + 4]->region->steady.cutoff), 1);
+	{
+		const __m256 a = _mm256_unpacklo_ps(q[0], q[1]), b = _mm256_unpackhi_ps(q[0], q[1]), c = _mm256_unpacklo_ps(q[2], q[3]), d = _mm256_unpackhi_ps(q[2], q[3]);
+		q[0] = _mm256_shuffle_ps(a, c, 0x44); q[1] = _mm256_shuffle_ps(a, c, 0xEE); q[2] = _mm256_shuffle_ps(b, d, 0x44); q[3] = _mm256_shuffle_ps(b, d, 0xEE);
+	}
+	const __m256 toCents = q[1], modulated = _mm256_cmp_ps(toCents, zero, _CMP_NEQ_OQ); const __m256i end = TSF_INT(q[2]), plain = TSF_INT(q[3]);
+	int more[TSF_STEADY]; TSF_EACH(i) memcpy(&more[i], &v[i]->lowpass.active, 4); /* active, isControlled, controlCents */
+	const __m256i filter = _mm256_setr_epi32(more[0], more[1], more[2], more[3], more[4], more[5], more[6], more[7]);
+
+	/* loops too short to be read in one piece are left to others */
+	const __m256 looping = TSF_BOTH(TSF_GTI(loopEnd, loopStart), TSF_GTI(end, loopEnd)), longLoop = TSF_GTI(_mm256_sub_epi32(loopEnd, loopStart), _mm256_set1_epi32(31));
+	__m256 bad = _mm256_andnot_ps(longLoop, looping);
+	bad = _mm256_or_ps(bad, _mm256_castsi256_ps(_mm256_cmpeq_epi32(plain, _mm256_setzero_si256())));
+	bad = _mm256_or_ps(bad, TSF_GTI(_mm256_and_si256(filter, _mm256_set1_epi32(0xFF00)), _mm256_setzero_si256()));
+	bad = _mm256_or_ps(bad, _mm256_andnot_ps(TSF_GTI(TSF_INT(E[2]), nInt), _mm256_castsi256_ps(_mm256_set1_epi32(-1))));
+	bad = _mm256_or_ps(bad, _mm256_andnot_ps(TSF_GTI(TSF_INT(E[7]), nInt), modulated));
+
+	/* envelopes: value at sample t of the block is level * exp(rate * t) or level + rate * t */
+	const __m256 exponential = _mm256_castsi256_ps(_mm256_slli_epi32(flags, 23)), a = _mm256_sub_ps(E[1], one), size = TSF_BOTH(a, absMask);
+	bad = _mm256_or_ps(bad, TSF_BOTH(_mm256_castsi256_ps(_mm256_srai_epi32(TSF_INT(exponential), 31)), _mm256_or_ps(TSF_LT(TSF_SET1(0.06f), size), TSF_LT(_mm256_mul_ps(_mm256_load_ps(ratio), TSF_SET1(0.35f * TSF_LANES_FX / 16.0f)), size)))); /* too fast for the approximations below */
+	__m256 y = _mm256_fmadd_ps(a, TSF_SET1(0.2f), TSF_SET1(-0.25f)); y = _mm256_fmadd_ps(a, y, TSF_SET1(1.0f / 3)); y = _mm256_fmadd_ps(a, y, TSF_SET1(-0.5f)); y = _mm256_fmadd_ps(a, y, one);
+	const __m256 rate = _mm256_mul_ps(_mm256_mul_ps(a, y), TSF_SET1(1.0f / TSF_LANES_FX)); /* log(slopeBlock) */
+	__m256 power = E[1], decay = one;
+	for (int k = frames / TSF_LANES_FX; k; k >>= 1, power = _mm256_mul_ps(power, power)) if (k & 1) decay = _mm256_mul_ps(decay, power);
+	const __m256 levelEnd = _mm256_blendv_ps(_mm256_fmadd_ps(E[0], n, level), _mm256_mul_ps(level, decay), exponential);
+	bad = _mm256_or_ps(bad, TSF_BOTH(_mm256_castsi256_ps(_mm256_cmpeq_epi32(segment, _mm256_set1_epi32(TSF_SEGMENT_RELEASE))), TSF_LT(_mm256_mul_ps(levelEnd, noteGain), TSF_SET1(tsf_releaseKill)))); /* ends in this block */
+
+	/* cutoff, as a position between two lines of the grid; crossing one by a quarter step is no less accurate than the middle between two */
+	const __m256 modSlope = TSF_BOTH(E[5], modulated), cents = _mm256_add_ps(_mm256_add_ps(q[0], _mm256_cvtepi32_ps(_mm256_srai_epi32(filter, 16))), _mm256_mul_ps(TSF_BOTH(E[4], modulated), toCents)), centsRate = _mm256_mul_ps(modSlope, toCents);
+	const __m256 moving = TSF_BOTH(modulated, _mm256_or_ps(_mm256_cmp_ps(centsRate, zero, _CMP_NEQ_OQ), _mm256_cmp_ps(cents, cutoffBefore, _CMP_NEQ_OQ)));
+	const __m256 pos = _mm256_mul_ps(cents, TSF_SET1(1.0f / TSF_BANK_CENTS)), posRate = _mm256_mul_ps(centsRate, TSF_SET1(1.0f / TSF_BANK_CENTS));
+	const __m256 line = _mm256_floor_ps(_mm256_fmadd_ps(posRate, TSF_SET1(0.5f * (float)frames), pos)), w0 = _mm256_sub_ps(pos, line), w1 = _mm256_fmadd_ps(posRate, n, w0);
+	const __m256 outside = _mm256_or_ps(TSF_LT(_mm256_min_ps(w0, w1), TSF_SET1(-0.25f)), TSF_LT(TSF_SET1(1.25f), _mm256_max_ps(w0, w1)));
+	const __m256 inactive = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(filter, _mm256_set1_epi32(0xFF)), _mm256_setzero_si256()));
+	bad = _mm256_or_ps(bad, _mm256_blendv_ps(inactive, _mm256_or_ps(outside, TSF_LT(TSF_SET1(13500.0f), _mm256_max_ps(cents, _mm256_fmadd_ps(centsRate, n, cents)))), moving));
+	want &= ~_mm256_movemask_ps(bad);
+	if (!want) return 0;
+
+	/* gain of the first group and from one to the next, and the same for the weight of the upper filter */
+	const __m256 scaled = _mm256_mul_ps(noteGain, TSF_SET1(TSF_SAMPLE_SCALE / 16384.0f)), linear = _mm256_mul_ps(scaled, E[0]);
+	float gainAt[TSF_STEADY] __attribute__((aligned(32))), gainStep[TSF_STEADY] __attribute__((aligned(32))), highAt[TSF_STEADY] __attribute__((aligned(32))), highStep[TSF_STEADY] __attribute__((aligned(32)));
+	float ends[TSF_STEADY] __attribute__((aligned(32))), modEnds[TSF_STEADY] __attribute__((aligned(32))), cutoffs[TSF_STEADY] __attribute__((aligned(32)));
+	int lines[TSF_STEADY] __attribute__((aligned(32))), tap01[TSF_STEADY] __attribute__((aligned(32))), tap23[TSF_STEADY] __attribute__((aligned(32)));
+	_mm256_store_ps(gainAt, _mm256_mul_ps(scaled, _mm256_blendv_ps(_mm256_fmadd_ps(E[0], starts, level), _mm256_mul_ps(level, tsf_exp_small8(_mm256_mul_ps(rate, starts))), exponential)));
+	_mm256_store_ps(gainStep, _mm256_blendv_ps(_mm256_mul_ps(linear, steps), tsf_exp_small8(_mm256_mul_ps(rate, steps)), exponential));
+	_mm256_store_ps(highAt, _mm256_fmadd_ps(posRate, starts, w0)); _mm256_store_ps(highStep, _mm256_mul_ps(posRate, steps));
+	_mm256_store_ps(ends, levelEnd); _mm256_store_ps(modEnds, _mm256_fmadd_ps(modSlope, n, E[4])); _mm256_store_ps(cutoffs, _mm256_fmadd_ps(centsRate, TSF_SET1((float)(frames - TSF_LANES_FX)), cents));
+	_mm256_store_si256((__m256i*)lines, _mm256_cvtps_epi32(line));
+	{
+		/* the 4 weights that shift a voice by a fraction of a sample, see tsf_bus_taps */
+		const __m256 d = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_load_si256((const __m256i*)fraction)), TSF_SET1(1.0f / 16777216.0f)), e = _mm256_sub_ps(one, d), de = _mm256_mul_ps(d, e);
+		const __m256 inner = _mm256_mul_ps(_mm256_fmadd_ps(de, TSF_SET1(0.5f), one), TSF_SET1(16384.0f)), outer = _mm256_mul_ps(de, TSF_SET1(-16384.0f / 6.0f));
+		#define TSF_PAIR(X, Y) _mm256_blend_epi16(_mm256_cvtps_epi32(X), _mm256_slli_epi32(_mm256_cvtps_epi32(Y), 16), 0xAA)
+		_mm256_store_si256((__m256i*)tap01, TSF_PAIR(_mm256_mul_ps(outer, _mm256_add_ps(one, e)), _mm256_mul_ps(e, inner)));
+		_mm256_store_si256((__m256i*)tap23, TSF_PAIR(_mm256_mul_ps(d, inner), _mm256_mul_ps(outer, _mm256_add_ps(one, d))));
+		#undef TSF_PAIR
+	}
+	const int expBits = _mm256_movemask_ps(exponential), moveBits = _mm256_movemask_ps(moving), loopBits = _mm256_movemask_ps(looping), modBits = _mm256_movemask_ps(modulated);
+
+	int done = 0;
+	const __m256 index = _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7);
+	for (int left = want; left; left &= left - 1)
+	{
+		const int i = __builtin_ctz((unsigned)left), need = groups[i] * 16 + 3; const TSF_BOOL loop = (loopBits >> i) & 1, two = (moveBits >> i) & 1, ramp = (inc[i] < ((tsf_u64)1 << 31)); struct tsf_voice* u = v[i];
+		if (loop ? phase[i] >= ((tsf_u64)u->loopEnd + 1) << 32 : at[i] + need >= u->region->steady.end) continue;
+		short copy[TSF_BUS_GROUPS * 16 + 64]; const short* in = f->fontSamples + at[i];
+		if (at[i] < 1 || (loop && at[i] + need - 1 > (int)u->loopEnd)) in = tsf_bus_unroll(copy, f->fontSamples, (long long)at[i] - 1, need + 1, 0, u->loopStart, loop ? (long long)u->loopEnd : -1) + 1;
+
+		int filterLo, filterHi = 0; float (*lo)[16], (*hi)[16] = TSF_NULL;
+		struct tsf_steady_buses* known = &B->steadyBuses[lines[i] & 15];
+		if (!two)
+		{
+			if (B->numBuses == TSF_BUSES) continue;
+			if (u->lowpass.a0 < 0.0f) tsf_voice_lowpass_cutoff(&u->lowpass, u->lpFres, f->outSampleRate);
+			if ((filterLo = tsf_bank_find(B, u, TSF_BANK_FIXED)) < 0) continue;
+			lo = tsf_bus_find(B, filterLo, inc[i])->sum;
+		}
+		else if (known->inc == inc[i] && known->line == lines[i] && known->panL == u->panFactorLeft && known->panR == u->panFactorRight && known->QInv == u->lowpass.QInv)
+		{
+			filterLo = known->filterLo; filterHi = known->filterHi; lo = B->buses[known->lo].sum; hi = B->buses[known->hi].sum;
+		}
+		else
+		{
+			if (B->bank->count > TSF_BANK_FILTERS - 2 || B->numBuses > TSF_BUSES - 2) continue;
+			filterLo = tsf_bank_find(B, u, lines[i]); filterHi = tsf_bank_find(B, u, lines[i] + 1);
+			struct tsf_bus *busLo = tsf_bus_find(B, filterLo, inc[i]), *busHi = tsf_bus_find(B, filterHi, inc[i]);
+			lo = busLo->sum; hi = busHi->sum;
+			*known = (struct tsf_steady_buses){ inc[i], u->panFactorLeft, u->panFactorRight, u->lowpass.QInv, lines[i], (short)filterLo, (short)filterHi, (short)(busLo - B->buses), (short)(busHi - B->buses) };
+		}
+		if (u->lowpass.z1 != 0.0f || u->lowpass.z2 != 0.0f)
+		{
+			const float gain0 = u->ampenv.level * u->noteGain, toHi = (two ? _mm256_cvtss_f32(_mm256_permutevar8x32_ps(w0, _mm256_set1_epi32(i))) : 0.0f);
+			tsf_bank_take_state(&B->bank->filters[filterLo].lowpass, &u->lowpass, gain0 * (1.0f - toHi));
+			if (two) tsf_bank_take_state(&B->bank->filters[filterHi].lowpass, &u->lowpass, gain0 * toHi);
+			u->lowpass.z1 = u->lowpass.z2 = 0.0f;
+		}
+
+		float gainLo[TSF_BUS_GROUPS + 12], gainHi[TSF_BUS_GROUPS + 12]; const TSF_BOOL curved = (expBits >> i) & 1;
+		__m256 g, gStep, w = _mm256_fmadd_ps(index, _mm256_broadcast_ss(&highStep[i]), _mm256_broadcast_ss(&highAt[i])); const __m256 wStep = TSF_SET1(highStep[i] * 8.0f);
+		if (curved)
+		{
+			const float s = gainStep[i], s2 = s * s, s4 = s2 * s2;
+			g = _mm256_mul_ps(_mm256_mul_ps(_mm256_blend_ps(one, TSF_SET1(s), 0xAA), _mm256_blend_ps(one, TSF_SET1(s2), 0xCC)), _mm256_blend_ps(TSF_SET1(gainAt[i]), TSF_SET1(gainAt[i] * s4), 0xF0)); gStep = TSF_SET1(s4 * s4);
+		}
+		else { g = _mm256_fmadd_ps(index, _mm256_broadcast_ss(&gainStep[i]), _mm256_broadcast_ss(&gainAt[i])); gStep = TSF_SET1(gainStep[i] * 8.0f); }
+		for (int k = 0; k < groups[i] + ramp; k += 8)
+		{
+			const __m256 high = _mm256_mul_ps(g, w);
+			if (two) { _mm256_storeu_ps(gainHi + k, high); _mm256_storeu_ps(gainLo + k, _mm256_sub_ps(g, high)); w = _mm256_add_ps(w, wStep); } else _mm256_storeu_ps(gainLo + k, g);
+			g = (curved ? _mm256_mul_ps(g, gStep) : _mm256_add_ps(g, gStep));
+		}
+		const __m256i taps01 = _mm256_set1_epi32(tap01[i]), taps23 = _mm256_set1_epi32(tap23[i]);
+		if (two) { if (ramp) tsf_bus_mix(lo, hi, in, taps01, taps23, groups[i], gainLo, gainHi, 1, 1); else tsf_bus_mix(lo, hi, in, taps01, taps23, groups[i], gainLo, gainHi, 0, 1); }
+		else { if (ramp) tsf_bus_mix(lo, TSF_NULL, in, taps01, taps23, groups[i], gainLo, TSF_NULL, 1, 0); else tsf_bus_mix(lo, TSF_NULL, in, taps01, taps23, groups[i], gainLo, TSF_NULL, 0, 0); }
+
+		u->ampenv.level = ends[i]; u->ampenv.samplesUntilNextSegment -= frames;
+		if ((modBits >> i) & 1) { u->modenv.level = modEnds[i]; u->modenv.samplesUntilNextSegment -= frames; }
+		if (two) { u->lowpass.active = TSF_TRUE; u->lowpass.a0 = -1.0f; u->lpFres = cutoffs[i]; } /* stale coefficients, as in tsf_lanes_add_until */
+		tsf_u64 next = phase[i] + inc[i] * (tsf_u64)frames;
+		if (loop) while (next >= ((tsf_u64)u->loopEnd + 1) << 32) next -= (tsf_u64)(u->loopEnd - u->loopStart + 1) << 32;
+		u->sourceSamplePosition = (double)next * (1.0 / 4294967296.0);
+		done |= 1 << i;
+	}
+	return done;
+	#undef TSF_SET1
+	#undef TSF_INT
+	#undef TSF_BOTH
+	#undef TSF_LT
+	#undef TSF_GTI
+	#undef TSF_EACH
 }
 
 /* 4 point Lagrange interpolation of n samples from `phase` on (writes up to 7 more); in[-1] must exist. */
@@ -2465,7 +2682,7 @@ static void tsf_bank_begin(struct tsf_lanes* B, struct tsf_bank* bank, int frame
 		bank->filters[n++].used = TSF_FALSE;
 	}
 	bank->count = n;
-	B->bank = (collect && frames <= TSF_LANES_MAXN ? bank : TSF_NULL); B->bankHint = 0;
+	B->bank = (collect && frames <= TSF_LANES_MAXN ? bank : TSF_NULL); memset(B->bankHint, 0, sizeof(B->bankHint)); memset(B->steadyBuses, 0, sizeof(B->steadyBuses));
 	if (!B->count) { B->frames = frames; B->rate = rate; }
 }
 

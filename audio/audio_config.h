@@ -98,7 +98,7 @@ _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0,
 #define MAXWORKITEMS 4096
 #define VOICE_DEAD 0xFFFFFFFFu /* never used as a slot tag */
 #define BANK_KEY_VOICES 24 /* dense passages: voices of keys with at least this many share filters */
-#define INGEST_PAR_VOICES 8192 /* above this many sounding voices the per-key note bookkeeping is shared out even without new notes */
+#define INGEST_PAR_VOICES 8192 /* from this many sounding voices on, each key's notes are handled by the thread that renders it, right before that */
 
 static inline float velocityCurve(int velocity) {
     float norm = (float)velocity / 127.f;
@@ -109,6 +109,7 @@ typedef struct {
     int key;
     int begin;
     int end;
+    int advance;     /* handle the key's notes of this block first; begin and end are set after that */
     int singleOwner; /* 1 when this worker owns the entire key (enables lock-free per-key DSP) */
 } RenderWorkItem;
 
@@ -218,6 +219,7 @@ typedef struct {
     int count;
     uint16_t heap[MAXL];
     uint16_t heapPos[MAXL];
+    float prio[MAXL]; /* of each slot, while the heap is valid */
     int heapLen;
     int heapBlock;
     int lastSlotIndex;
@@ -328,6 +330,7 @@ static struct {
     int *activeVoiceBuf;
     int freeVoiceTop[128];
     int activeVoiceCount[128];
+    uint8_t keyNotesPending[128]; /* its notes of this block are handled when it is rendered */
     uint8_t keyReclaimed[128]; /* finished voices of the key were already returned this block (during the note pass) */
     KeyVoiceRing keyRings[128];
     VoiceSlot liveSlots[128];
