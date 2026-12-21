@@ -10,7 +10,7 @@
  *     note ingestion and voice rendering across worker threads.
  *   - High-NPS safety uses absolute-sample-clock bucket coalescing with bounded scanning.
  *   - Merged/kicked notes drive a per-key transient exciter and mid/side Haas decorrelator.
- *   - Output passes through a 1.3 ms lookahead peak limiter with adaptive release.
+ *   - Output passes through a four band limiter and a peak limiter (limiter.h), 2.8 ms lookahead together.
  */
 #ifndef APLUS_AUDIO_H
 #define APLUS_AUDIO_H

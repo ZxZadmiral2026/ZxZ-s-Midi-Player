@@ -54,6 +54,24 @@ _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0,
 #ifndef LIM_REL_MS
 #define LIM_REL_MS 83.3f
 #endif
+/* After a loud part the gain returns quickly, in LIM_RECOVER_MS, once LIM_CALM parts of 15 ms have passed without another one; when loud hits come
+ * regularly, not before the next one is overdue */
+#ifndef LIM_RECOVER_MS
+#define LIM_RECOVER_MS 40.f
+#endif
+#ifndef LIM_PREDICT
+#define LIM_PREDICT 1
+#endif
+#define LIM_CALM 4
+#define LIM_PARTS 48
+#define LIM_PART_SAMPLES (RATE * 15 / 1000)
+
+typedef struct {
+    float depth;            /* average reduction lately */
+    float least[LIM_PARTS]; /* lowest gain that was needed in each of the last parts */
+    float calmLeast, watchLeast; /* over the last LIM_CALM parts, over the last `watch` parts */
+    int pos, samples, watch, sinceHit, gap;
+} LimiterRelease;
 
 /* Velocity curve: 1 = squared (vel/127)^2, 0 = linear vel/127 */
 #ifndef VEL_CURVE_POW2
@@ -397,7 +415,7 @@ static struct {
     double limGainSum;
     float limGainHist[LA];
     float limGain;
-    float limDepth;
+    LimiterRelease limRelease;
     int limDelayIdx;
     int limNeedIdx;
     int limGainIdx;

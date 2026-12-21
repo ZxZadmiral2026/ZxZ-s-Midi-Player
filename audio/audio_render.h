@@ -1,10 +1,11 @@
-/* audio_render.h - Voice rendering, per-key coalesce DSP, fallback synth, and peak limiter. */
+/* audio_render.h - Voice rendering, per-key coalesce DSP, fallback synth. */
 #ifndef APLUS_AUDIO_RENDER_H
 #define APLUS_AUDIO_RENDER_H
 
 #include "audio_config.h"
 #include "audio_pool.h"
 #include "audio_steal.h"
+#include "limiter.h"
 
 _Static_assert(BLOCK <= TSF_LANES_MAXN, "TSF_LANES_MAXN must cover the longest block");
 static struct tsf_lanes voiceLanes[MAXWORK + 1];
@@ -896,67 +897,6 @@ static void renderFallbackSynth(float *mixMono, int frames) {
         }
         audioEngine.synthPhase[key] = phase;
         audioEngine.synthAmp[key] = amp;
-    }
-}
-
-/* Apply master volume followed by the lookahead peak limiter. */
-static void applyOutputLimiter(float *stereo, int frames) {
-    const float thresh = LIM_THRESH;
-    const float fixedRel = 1.0f / (LIM_REL_MS * 0.001f * (float)RATE);
-    const float fastRel = 1.0f / (LIM_REL_FAST_MS * 0.001f * (float)RATE);
-    const float slowRel = 1.0f / (LIM_REL_SLOW_MS * 0.001f * (float)RATE);
-    const float depthCoeff = 1.0f / (LIM_DEPTH_MS * 0.001f * (float)RATE);
-    (void)fixedRel;
-    (void)fastRel;
-    (void)slowRel;
-    (void)depthCoeff;
-
-    for (int i = 0; i < frames; i++) {
-        float l = stereo[i * 2] * audioSettings.volume;
-        float r = stereo[i * 2 + 1] * audioSettings.volume;
-        if (audioEngine.bypassLimiter) {
-            stereo[i * 2] = l;
-            stereo[i * 2 + 1] = r;
-            continue;
-        }
-
-        float peak = fmaxf(fabsf(l), fabsf(r));
-        float needed = peak > thresh ? thresh / peak : 1.f;
-        audioEngine.limNeed[audioEngine.limNeedIdx] = needed;
-        audioEngine.limNeedIdx = (audioEngine.limNeedIdx == LA) ? 0 : (audioEngine.limNeedIdx + 1);
-
-        float minNeeded = 1.f;
-        for (int k = 0; k <= LA; k++) {
-            if (audioEngine.limNeed[k] < minNeeded) {
-                minNeeded = audioEngine.limNeed[k];
-            }
-        }
-
-#if LIM_ADAPT
-        audioEngine.limDepth += ((1.f - audioEngine.limGain) - audioEngine.limDepth) * depthCoeff;
-        float weight = audioEngine.limDepth * (1.f / LIM_DEPTH_FULL);
-        if (weight > 1.f) {
-            weight = 1.f;
-        }
-        float relax = audioEngine.limGain + (1.f - audioEngine.limGain) * (fastRel + (slowRel - fastRel) * weight);
-#else
-        float relax = audioEngine.limGain + (1.f - audioEngine.limGain) * fixedRel;
-#endif
-
-        audioEngine.limGain = minNeeded < relax ? minNeeded : relax;
-        audioEngine.limGainSum += audioEngine.limGain - audioEngine.limGainHist[audioEngine.limGainIdx];
-        audioEngine.limGainHist[audioEngine.limGainIdx] = audioEngine.limGain;
-        audioEngine.limGainIdx = (audioEngine.limGainIdx == LA - 1) ? 0 : (audioEngine.limGainIdx + 1);
-
-        float smoothedGain = (float)(audioEngine.limGainSum / LA);
-        float dlyL = audioEngine.limDelay[audioEngine.limDelayIdx][0];
-        float dlyR = audioEngine.limDelay[audioEngine.limDelayIdx][1];
-        audioEngine.limDelay[audioEngine.limDelayIdx][0] = l;
-        audioEngine.limDelay[audioEngine.limDelayIdx][1] = r;
-        audioEngine.limDelayIdx = (audioEngine.limDelayIdx == LA - 1) ? 0 : (audioEngine.limDelayIdx + 1);
-
-        stereo[i * 2] = dlyL * smoothedGain;
-        stereo[i * 2 + 1] = dlyR * smoothedGain;
     }
 }
 
