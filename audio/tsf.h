@@ -331,7 +331,8 @@ typedef char tsf_char20[20];
 struct tsf
 {
 	struct tsf_preset* presets;
-	float* fontSamples;
+	short* fontSamples; /* 16 bit as in the file, half the memory traffic of floats */
+	const float* floatSamples; /* if set, read instead of fontSamples (see audio_loops.h) */
 	struct tsf_voice* voices;
 	struct tsf_channels* channels;
 
@@ -420,8 +421,8 @@ static void tsf_hydra_read_shdr(struct tsf_hydra_shdr* i, struct tsf_stream* str
 
 struct tsf_riffchunk { tsf_fourcc id; tsf_u32 size; };
 struct tsf_envelope { float delay, attack, hold, decay, sustain, release, keynumToHold, keynumToDecay; };
-struct tsf_voice_envelope { unsigned char segment, segmentIsExponential : 1, isAmpEnv : 1; short midiVelocity; float level, slope, slopeBlock; int samplesUntilNextSegment; struct tsf_envelope parameters; };
-struct tsf_voice_lowpass { float QInv, a0, a1, b1, b2, z1, z2; TSF_BOOL active; };
+struct tsf_voice_envelope { unsigned char segment, segmentIsExponential : 1, isAmpEnv : 1; short midiVelocity; float level, slope, slopeBlock; int samplesUntilNextSegment; };
+struct tsf_voice_lowpass { float QInv, a0, a1, b1, b2, z1, z2; TSF_BOOL active, isControlled; /* set by MIDI filter controllers: never shares a filter */ short controlCents; /* what they add to the cutoff */ };
 struct tsf_voice_lfo { int samplesUntil; float level, delta; };
 
 struct tsf_region
@@ -449,20 +450,31 @@ struct tsf_preset
 	int regionNum;
 };
 
+#include <stddef.h>
 struct tsf_voice
 {
-	int playingPreset, playingKey, playingChannel, heldSustain;
+	/* The first 128 bytes hold everything a block of a steadily playing voice reads or writes. */
 	struct tsf_region* region;
-	double pitchInputTimecents, pitchOutputFactor, pitchRatio;
-	double sourceSamplePosition;
-	float  noteGainDB, noteGain, panFactorLeft, panFactorRight;
-	unsigned int playIndex, loopStart, loopEnd;
+	double pitchRatio, sourceSamplePosition;
+	int playingPreset;
+	int fxPos; /* samples since the last effect-grid edge (0..63): envelopes/LFOs/filter update on a grid anchored at the voice's own start, not at each render call */
+	unsigned int loopStart, loopEnd;
+	float noteGain, panFactorLeft, panFactorRight;
+	#define TSF_NOT_SOUNDED -1e30f /* lpFres of a voice that has not been rendered yet */
+	float lpFres; /* cutoff (cents) the stored lowpass coefficients were built for; skips the rebuild when it has not moved */
 	struct tsf_voice_envelope ampenv, modenv;
 	struct tsf_voice_lowpass lowpass;
-	float lpFres; /* cutoff (cents) the stored lowpass coefficients were built for; skips the rebuild when it has not moved */
+	/* used at note start, segment changes and by modulated voices */
+	int playingKey, playingChannel, heldSustain;
+	unsigned int playIndex;
+	double pitchInputTimecents, pitchOutputFactor;
+	float noteGainDB;
+	struct tsf_envelope ampParams, modParams; /* envelope times of ampenv/modenv, see TSF_ENV_PARAMS */
 	struct tsf_voice_lfo modlfo, viblfo;
-	int fxPos; /* samples since the last effect-grid edge (0..63): envelopes/LFOs/filter update on a grid anchored at the voice's own start, not at each render call */
 };
+typedef char tsf_voice_hot_size_check[(offsetof(struct tsf_voice, playingKey) <= 128) ? 1 : -1];
+#define TSF_ENV_PARAMS(e) ((e)->isAmpEnv ? &((struct tsf_voice*)((char*)(e) - offsetof(struct tsf_voice, ampenv)))->ampParams \
+                                         : &((struct tsf_voice*)((char*)(e) - offsetof(struct tsf_voice, modenv)))->modParams)
 
 struct tsf_channel
 {
@@ -987,8 +999,9 @@ static int tsf_decode_sf3_samples(const void* rawBuffer, float** pFloatBuffer, u
 }
 #endif
 
-static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream)
+static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, short** pSamples, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream)
 {
+	(void)pFloatBuffer; (void)pSamples;
 	#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 	// With OGG Vorbis support we cannot pre-allocate the memory for tsf_decode_sf3_samples
 	tsf_u32 resNum, resMax; float* oldres;
@@ -1005,30 +1018,30 @@ static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned in
 	*pSmplCount = resNum;
 	return (*pFloatBuffer ? 1 : 0);
 	#else
-	// Inline convert the samples from short to float
-	float *res, *out; const short *in;
+	/* the file's own format; only the padding is added */
+	short* res;
 	(void)pRawBuffer;
 	*pSmplCount = chunkSmpl->size / (unsigned int)sizeof(short);
-	*pFloatBuffer = (float*)TSF_MALLOC((*pSmplCount + TSF_SAMPLE_PADDING) * sizeof(float));
-	if (*pFloatBuffer) TSF_MEMSET(*pFloatBuffer + *pSmplCount, 0, TSF_SAMPLE_PADDING * sizeof(float));
-	if (!*pFloatBuffer || !stream->read(stream->data, *pFloatBuffer, chunkSmpl->size)) return 0;
-	for (res = *pFloatBuffer, out = res + *pSmplCount, in = (short*)res + *pSmplCount; out != res;)
-		*(--out) = (float)(*(--in) / 32767.0);
-	return 1;
+	*pSamples = res = (short*)TSF_MALLOC((*pSmplCount + TSF_SAMPLE_PADDING) * sizeof(short));
+	if (!res) return 0;
+	TSF_MEMSET(res + *pSmplCount, 0, TSF_SAMPLE_PADDING * sizeof(short));
+	return stream->read(stream->data, res, *pSmplCount * (unsigned int)sizeof(short)) && ((chunkSmpl->size & 1) == 0 || stream->skip(stream->data, 1));
 	#endif
 }
 
 static int tsf_voice_envelope_release_samples(struct tsf_voice_envelope* e, float outSampleRate)
 {
-	return (int)((e->parameters.release <= 0 ? TSF_FASTRELEASETIME : e->parameters.release) * outSampleRate);
+	const float release = TSF_ENV_PARAMS(e)->release;
+	return (int)((release <= 0 ? TSF_FASTRELEASETIME : release) * outSampleRate);
 }
 
 static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short active_segment, float outSampleRate)
 {
+	const struct tsf_envelope* params = TSF_ENV_PARAMS(e);
 	switch (active_segment)
 	{
 		case TSF_SEGMENT_NONE:
-			e->samplesUntilNextSegment = (int)(e->parameters.delay * outSampleRate);
+			e->samplesUntilNextSegment = (int)(params->delay * outSampleRate);
 			if (e->samplesUntilNextSegment > 0)
 			{
 				e->segment = TSF_SEGMENT_DELAY;
@@ -1039,13 +1052,13 @@ static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short a
 			}
 			/* fall through */
 		case TSF_SEGMENT_DELAY:
-			e->samplesUntilNextSegment = (int)(e->parameters.attack * outSampleRate);
+			e->samplesUntilNextSegment = (int)(params->attack * outSampleRate);
 			if (e->samplesUntilNextSegment > 0)
 			{
 				if (!e->isAmpEnv)
 				{
 					//mod env attack duration scales with velocity (velocity of 1 is full duration, max velocity is 0.125 times duration)
-					e->samplesUntilNextSegment = (int)(e->parameters.attack * ((145 - e->midiVelocity) / 144.0f) * outSampleRate);
+					e->samplesUntilNextSegment = (int)(params->attack * ((145 - e->midiVelocity) / 144.0f) * outSampleRate);
 				}
 				e->segment = TSF_SEGMENT_ATTACK;
 				e->segmentIsExponential = TSF_FALSE;
@@ -1055,7 +1068,7 @@ static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short a
 			}
 			/* fall through */
 		case TSF_SEGMENT_ATTACK:
-			e->samplesUntilNextSegment = (int)(e->parameters.hold * outSampleRate);
+			e->samplesUntilNextSegment = (int)(params->hold * outSampleRate);
 			if (e->samplesUntilNextSegment > 0)
 			{
 				e->segment = TSF_SEGMENT_HOLD;
@@ -1066,7 +1079,7 @@ static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short a
 			}
 			/* fall through */
 		case TSF_SEGMENT_HOLD:
-			e->samplesUntilNextSegment = (int)(e->parameters.decay * outSampleRate);
+			e->samplesUntilNextSegment = (int)(params->decay * outSampleRate);
 			if (e->samplesUntilNextSegment > 0)
 			{
 				e->segment = TSF_SEGMENT_DECAY;
@@ -1078,20 +1091,20 @@ static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short a
 					e->slope = TSF_EXPF(mysterySlope);
 					e->slopeBlock = TSF_EXPF(mysterySlope * (float)TSF_RENDER_EFFECTSAMPLEBLOCK);
 					e->segmentIsExponential = TSF_TRUE;
-					if (e->parameters.sustain > 0.0f)
+					if (params->sustain > 0.0f)
 					{
 						// Again, this is following LinuxSampler's example, which is similar to
 						// SF2-style decay, where "decay" specifies the time it would take to
 						// get to zero, not to the sustain level.  The SFZ spec is not that
 						// specific about what "decay" means, so perhaps it's really supposed
 						// to specify the time to reach the sustain level.
-						e->samplesUntilNextSegment = (int)(TSF_LOG(e->parameters.sustain) / mysterySlope);
+						e->samplesUntilNextSegment = (int)(TSF_LOG(params->sustain) / mysterySlope);
 					}
 				}
 				else
 				{
 					e->slope = -1.0f / e->samplesUntilNextSegment;
-					e->samplesUntilNextSegment = (int)(e->parameters.decay * (1.0f - e->parameters.sustain) * outSampleRate);
+					e->samplesUntilNextSegment = (int)(params->decay * (1.0f - params->sustain) * outSampleRate);
 					e->segmentIsExponential = TSF_FALSE;
 				}
 				return;
@@ -1099,7 +1112,7 @@ static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short a
 			/* fall through */
 		case TSF_SEGMENT_DECAY:
 			e->segment = TSF_SEGMENT_SUSTAIN;
-			e->level = e->parameters.sustain;
+			e->level = params->sustain;
 			e->slope = 0.0f;
 			e->samplesUntilNextSegment = 0x7FFFFFFF;
 			e->segmentIsExponential = TSF_FALSE;
@@ -1132,19 +1145,21 @@ static void tsf_voice_envelope_nextsegment(struct tsf_voice_envelope* e, short a
 
 static void tsf_voice_envelope_setup(struct tsf_voice_envelope* e, struct tsf_envelope* new_parameters, int midiNoteNumber, short midiVelocity, TSF_BOOL isAmpEnv, float outSampleRate)
 {
-	e->parameters = *new_parameters;
-	if (e->parameters.keynumToHold)
+	struct tsf_envelope* params;
+	e->isAmpEnv = isAmpEnv;
+	params = TSF_ENV_PARAMS(e);
+	*params = *new_parameters;
+	if (params->keynumToHold)
 	{
-		e->parameters.hold += e->parameters.keynumToHold * (60.0f - midiNoteNumber);
-		e->parameters.hold = (e->parameters.hold < -10000.0f ? 0.0f : tsf_timecents2Secsf(e->parameters.hold));
+		params->hold += params->keynumToHold * (60.0f - midiNoteNumber);
+		params->hold = (params->hold < -10000.0f ? 0.0f : tsf_timecents2Secsf(params->hold));
 	}
-	if (e->parameters.keynumToDecay)
+	if (params->keynumToDecay)
 	{
-		e->parameters.decay += e->parameters.keynumToDecay * (60.0f - midiNoteNumber);
-		e->parameters.decay = (e->parameters.decay < -10000.0f ? 0.0f : tsf_timecents2Secsf(e->parameters.decay));
+		params->decay += params->keynumToDecay * (60.0f - midiNoteNumber);
+		params->decay = (params->decay < -10000.0f ? 0.0f : tsf_timecents2Secsf(params->decay));
 	}
 	e->midiVelocity = midiVelocity;
-	e->isAmpEnv = isAmpEnv;
 	tsf_voice_envelope_nextsegment(e, TSF_SEGMENT_NONE, outSampleRate);
 }
 
@@ -1163,6 +1178,8 @@ static float tsf_ipowf(float b, int n)
 
 /* A releasing voice is dropped once level*gain falls under this linear amplitude (default 1e-4 = -80 dB; 1e-3 = -60 dB). Set via APLUS_RELEASE_DB. */
 static float tsf_releaseKill = 1e-4f;
+/* How far (in cents) a moving cutoff may run before the lane renderer recomputes the filter; exact again at the end of each block. 0 = follow every step. */
+static float tsf_lanesCents = 0.0f;
 static void tsf_voice_envelope_process(struct tsf_voice_envelope* e, int numSamples, float outSampleRate)
 {
 	if (e->slope)
@@ -1212,6 +1229,43 @@ static void tsf_voice_lowpass_cutoff(struct tsf_voice_lowpass* lp, float fres, f
 	if (lp->active) tsf_voice_lowpass_setup(lp, fc);
 	memo[h].fres = fres; memo[h].q = lp->QInv; memo[h].rate = sampleRate; memo[h].act = lp->active;
 	memo[h].a0 = lp->a0; memo[h].a1 = lp->a1; memo[h].b1 = lp->b1; memo[h].b2 = lp->b2;
+}
+
+/* The filter's coefficients have been replaced (old: the filter before that, NULL if there was none): converts z1/z2 to match. They only mean something together with the
+   coefficients; left alone they make a burst when the cutoff jumps. Goes through the integrator states s1, s2 of the equivalent state variable
+   filter (s2 is its output at rest), which do not depend on the cutoff. A filter that was off starts as if it had been following the signal. */
+static void tsf_voice_lowpass_adapt(struct tsf_voice_lowpass* e, const struct tsf_voice_lowpass* old, float sample)
+{
+	double s1 = 0.0, s2 = sample, n, g;
+	if (!e->active) { e->z1 = e->z2 = 0.0f; return; }
+	if (old && old->active)
+	{
+		if (old->z1 == 0.0f && old->z2 == 0.0f) return;
+		n = (double)old->a0 - 0.5 * old->b1; g = sqrt(old->a0 / n);
+		s2 = ((double)old->z1 - old->z2) / (2.0 * n);
+		s1 = (old->z1 / n - (1.0 / n - g * g) * s2) / g;
+	}
+	n = (double)e->a0 - 0.5 * e->b1; g = sqrt(e->a0 / n);
+	e->z1 = (float)(n * (g * s1 + (1.0 / n - g * g) * s2));
+	e->z2 = (float)(e->z1 - 2.0 * n * s2);
+}
+
+/* Sample at pos as a float, from the 16 bit data or from floats if there are any. */
+#define TSF_SAMPLE_SCALE (1.0f / 32767.0f)
+static inline float tsf_sample(const short* in16, const float* inF, unsigned int pos) { return (inF ? inF[pos] : in16[pos] * TSF_SAMPLE_SCALE); }
+
+/* The sample a voice is at. */
+static float tsf_voice_current_sample(const tsf* f, const struct tsf_voice* v)
+{
+	const double pos = v->sourceSamplePosition;
+	return (pos >= 0.0 && pos < (double)v->region->end ? tsf_sample(f->fontSamples, f->floatSamples, (unsigned int)pos) : 0.0f);
+}
+
+/* A voice's cutoff in cents with its modulation and MIDI filter controllers. */
+static float tsf_voice_cutoff_cents(const struct tsf_voice* v)
+{
+	const struct tsf_region* r = v->region;
+	return (float)(r->initialFilterFc + v->lowpass.controlCents) + v->modlfo.level * (float)r->modLfoToFilterFc + v->modenv.level * (float)r->modEnvToFilterFc;
 }
 
 static float tsf_voice_lowpass_process(struct tsf_voice_lowpass* e, float In)
@@ -1265,8 +1319,8 @@ static void tsf_voice_endquick(tsf* f, struct tsf_voice* v)
 	int repeats = (f->maxVoiceNum ? 2 : 1);
 	while (repeats--)
 	{
-		v->ampenv.parameters.release = 0.0f; tsf_voice_envelope_nextsegment(&v->ampenv, TSF_SEGMENT_SUSTAIN, f->outSampleRate);
-		v->modenv.parameters.release = 0.0f; tsf_voice_envelope_nextsegment(&v->modenv, TSF_SEGMENT_SUSTAIN, f->outSampleRate);
+		v->ampParams.release = 0.0f; tsf_voice_envelope_nextsegment(&v->ampenv, TSF_SEGMENT_SUSTAIN, f->outSampleRate);
+		v->modParams.release = 0.0f; tsf_voice_envelope_nextsegment(&v->modenv, TSF_SEGMENT_SUSTAIN, f->outSampleRate);
 	}
 }
 
@@ -1286,7 +1340,7 @@ static void tsf_voice_calcpitchratio(struct tsf_voice* v, float pitchShift, floa
 #define TSF_RESTRICT
 #endif
 
-static void tsf_render_span_mono_ref(const float* TSF_RESTRICT input, tsf_u64* TSF_RESTRICT ioPhase, tsf_u64 phaseInc,
+static void tsf_render_span_mono_ref(const short* TSF_RESTRICT input, const float* TSF_RESTRICT inputF, tsf_u64* TSF_RESTRICT ioPhase, tsf_u64 phaseInc,
                                  float* TSF_RESTRICT out, int cnt, float gainMono,
                                  struct tsf_voice_lowpass* TSF_RESTRICT lp, TSF_BOOL lpActive)
 {
@@ -1301,8 +1355,8 @@ static void tsf_render_span_mono_ref(const float* TSF_RESTRICT input, tsf_u64* T
 		}
 		if (phaseInc == ((tsf_u64)1 << 32) && (unsigned int)phase == 0)
 		{
-			const float* TSF_RESTRICT src = input + (unsigned int)(phase >> 32);
-			for (int i = 0; i < cnt; i++) out[i] += src[i] * gainMono;
+			const unsigned int src = (unsigned int)(phase >> 32);
+			for (int i = 0; i < cnt; i++) out[i] += tsf_sample(input, inputF, src + i) * gainMono;
 			*ioPhase = phase + ((tsf_u64)cnt << 32);
 			return;
 		}
@@ -1310,8 +1364,8 @@ static void tsf_render_span_mono_ref(const float* TSF_RESTRICT input, tsf_u64* T
 		{
 			unsigned int pos = (unsigned int)(phase >> 32);
 			float alpha = (float)(int)((unsigned int)phase >> 1) * inv31;
-			float s0 = input[pos];
-			out[i] += (s0 + (input[pos + 1] - s0) * alpha) * gainMono;
+			float s0 = tsf_sample(input, inputF, pos);
+			out[i] += (s0 + (tsf_sample(input, inputF, pos + 1) - s0) * alpha) * gainMono;
 			phase += phaseInc;
 		}
 	}
@@ -1320,10 +1374,10 @@ static void tsf_render_span_mono_ref(const float* TSF_RESTRICT input, tsf_u64* T
 		float a0 = lp->a0, a1 = lp->a1, b1 = lp->b1, b2 = lp->b2, z1 = lp->z1, z2 = lp->z2;
 		if (phaseInc == ((tsf_u64)1 << 32) && (unsigned int)phase == 0)
 		{
-			const float* TSF_RESTRICT src = input + (unsigned int)(phase >> 32);
+			const unsigned int src = (unsigned int)(phase >> 32);
 			for (int i = 0; i < cnt; i++)
 			{
-				float in = src[i];
+				float in = tsf_sample(input, inputF, src + i);
 				float y = in * a0 + z1;
 				z1 = in * a1 + z2 - b1 * y;
 				z2 = in * a0 - b2 * y;
@@ -1337,8 +1391,8 @@ static void tsf_render_span_mono_ref(const float* TSF_RESTRICT input, tsf_u64* T
 			{
 				unsigned int pos = (unsigned int)(phase >> 32);
 				float alpha = (float)(int)((unsigned int)phase >> 1) * inv31;
-				float s0 = input[pos];
-				float in = s0 + (input[pos + 1] - s0) * alpha;
+				float s0 = tsf_sample(input, inputF, pos);
+				float in = s0 + (tsf_sample(input, inputF, pos + 1) - s0) * alpha;
 				float y = in * a0 + z1;
 				z1 = in * a1 + z2 - b1 * y;
 				z2 = in * a0 - b2 * y;
@@ -1406,7 +1460,7 @@ static const struct tsf_bq8* tsf_bq8_get(const struct tsf_voice_lowpass* lp)
 
 /* Renders floor(cnt/8)*8 samples and returns how many it did; the caller finishes the remainder with the scalar kernel. */
 __attribute__((target("avx2,fma")))
-static int tsf_span_mono_avx2(const float* TSF_RESTRICT input, tsf_u64* ioPhase, tsf_u64 inc, float* TSF_RESTRICT out, int cnt, float gain,
+static int tsf_span_mono_avx2(const short* TSF_RESTRICT input, tsf_u64* ioPhase, tsf_u64 inc, float* TSF_RESTRICT out, int cnt, float gain,
                               struct tsf_voice_lowpass* lp, int lpActive)
 {
 	int nb = cnt >> 3; if (!nb) return 0;
@@ -1429,9 +1483,10 @@ static int tsf_span_mono_avx2(const float* TSF_RESTRICT input, tsf_u64* ioPhase,
 		__m256i q0 = _mm256_permutevar8x32_epi32(p0, idxHi), q1 = _mm256_permutevar8x32_epi32(p1, idxHi);
 		__m256i frac = _mm256_inserti128_si256(f0, _mm256_castsi256_si128(f1), 1);
 		__m256i pos  = _mm256_inserti128_si256(q0, _mm256_castsi256_si128(q1), 1);
-		__m256 s0 = _mm256_i32gather_ps(input, pos, 4), s1 = _mm256_i32gather_ps(input + 1, pos, 4);
+		__m256i pairs = _mm256_i32gather_epi32((const int*)(const void*)input, pos, 2); /* two neighbouring samples each */
+		__m256 s0 = _mm256_cvtepi32_ps(_mm256_srai_epi32(_mm256_slli_epi32(pairs, 16), 16)), s1 = _mm256_cvtepi32_ps(_mm256_srai_epi32(pairs, 16));
 		__m256 alpha = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(frac, 1)), inv31);
-		__m256 in = _mm256_fmadd_ps(_mm256_sub_ps(s1, s0), alpha, s0);
+		__m256 in = _mm256_mul_ps(_mm256_fmadd_ps(_mm256_sub_ps(s1, s0), alpha, s0), _mm256_set1_ps(TSF_SAMPLE_SCALE));
 		if (M)
 		{
 			float xa[8] __attribute__((aligned(32)));
@@ -1462,23 +1517,23 @@ static int tsf_span_mono_avx2(const float* TSF_RESTRICT input, tsf_u64* ioPhase,
 	return nb * 8;
 }
 #endif
-static void tsf_render_span_mono(const float* TSF_RESTRICT input, tsf_u64* TSF_RESTRICT ioPhase, tsf_u64 phaseInc,
+static void tsf_render_span_mono(const short* TSF_RESTRICT input, const float* TSF_RESTRICT inputF, tsf_u64* TSF_RESTRICT ioPhase, tsf_u64 phaseInc,
                                  float* TSF_RESTRICT out, int cnt, float gainMono,
                                  struct tsf_voice_lowpass* TSF_RESTRICT lp, TSF_BOOL lpActive)
 {
 #if defined(TSF_HAVE_AVX2_DISPATCH)
 	/* b2 is the squared pole radius: past 0.8 (cutoffs below ~1 kHz at 48 kHz, or strong resonance) the block form loses accuracy faster than the
 	   scalar loop does (see tests/span_check.c), so those voices stay on the scalar kernel. */
-	if (cnt >= 16 && gainMono != 0.0f && phaseInc != ((tsf_u64)1 << 32) && (!lpActive || lp->b2 < 0.8f))
+	if (!inputF && cnt >= 16 && gainMono != 0.0f && phaseInc != ((tsf_u64)1 << 32) && (!lpActive || lp->b2 < 0.8f))
 	{
 		if (tsf_has_avx2 < 0) tsf_has_avx2 = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
 		if (tsf_has_avx2) { int d = tsf_span_mono_avx2(input, ioPhase, phaseInc, out, cnt, gainMono, lp, lpActive); out += d; cnt -= d; if (!cnt) return; }
 	}
 #endif
-	tsf_render_span_mono_ref(input, ioPhase, phaseInc, out, cnt, gainMono, lp, lpActive);
+	tsf_render_span_mono_ref(input, inputF, ioPhase, phaseInc, out, cnt, gainMono, lp, lpActive);
 }
 
-static void tsf_render_span_stereo_i(const float* TSF_RESTRICT input, tsf_u64* TSF_RESTRICT ioPhase, tsf_u64 phaseInc,
+static void tsf_render_span_stereo_i(const short* TSF_RESTRICT input, const float* TSF_RESTRICT inputF, tsf_u64* TSF_RESTRICT ioPhase, tsf_u64 phaseInc,
                                      float* TSF_RESTRICT out, int cnt, float gainLeft, float gainRight,
                                      struct tsf_voice_lowpass* TSF_RESTRICT lp, TSF_BOOL lpActive)
 {
@@ -1495,8 +1550,8 @@ static void tsf_render_span_stereo_i(const float* TSF_RESTRICT input, tsf_u64* T
 		{
 			unsigned int pos = (unsigned int)(phase >> 32);
 			float alpha = (float)(int)((unsigned int)phase >> 1) * inv31;
-			float s0 = input[pos];
-			float val = s0 + (input[pos + 1] - s0) * alpha;
+			float s0 = tsf_sample(input, inputF, pos);
+			float val = s0 + (tsf_sample(input, inputF, pos + 1) - s0) * alpha;
 			out[i * 2]     += val * gainLeft;
 			out[i * 2 + 1] += val * gainRight;
 			phase += phaseInc;
@@ -1509,8 +1564,8 @@ static void tsf_render_span_stereo_i(const float* TSF_RESTRICT input, tsf_u64* T
 		{
 			unsigned int pos = (unsigned int)(phase >> 32);
 			float alpha = (float)(int)((unsigned int)phase >> 1) * inv31;
-			float s0 = input[pos];
-			float in = s0 + (input[pos + 1] - s0) * alpha;
+			float s0 = tsf_sample(input, inputF, pos);
+			float in = s0 + (tsf_sample(input, inputF, pos + 1) - s0) * alpha;
 			float y = in * a0 + z1;
 			z1 = in * a1 + z2 - b1 * y;
 			z2 = in * a0 - b2 * y;
@@ -1526,7 +1581,7 @@ static void tsf_render_span_stereo_i(const float* TSF_RESTRICT input, tsf_u64* T
 static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer, int numSamples, int mode)
 {
 	struct tsf_region* region = v->region;
-	float* input = f->fontSamples;
+	const short* input = f->fontSamples; const float* inputF = f->floatSamples;
 	float* outL = outputBuffer;
 	float* outR = (mode == TSF_STEREO_UNWEAVED ? outL + numSamples : TSF_NULL);
 
@@ -1549,7 +1604,7 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 	TSF_BOOL dynamicGain = (region->modLfoToVolume != 0);
 	float noteGain = 0, tmpModLfoToVolume;
 
-	if (dynamicLowpass) tmpInitialFilterFc = (float)region->initialFilterFc, tmpModLfoToFilterFc = (float)region->modLfoToFilterFc, tmpModEnvToFilterFc = (float)region->modEnvToFilterFc;
+	if (dynamicLowpass) tmpInitialFilterFc = (float)(region->initialFilterFc + v->lowpass.controlCents), tmpModLfoToFilterFc = (float)region->modLfoToFilterFc, tmpModEnvToFilterFc = (float)region->modEnvToFilterFc;
 	else tmpInitialFilterFc = 0, tmpModLfoToFilterFc = 0, tmpModEnvToFilterFc = 0;
 
 	if (dynamicPitchRatio) pitchRatio = 0, tmpModLfoToPitch = (float)region->modLfoToPitch, tmpVibLfoToPitch = (float)region->vibLfoToPitch, tmpModEnvToPitch = (float)region->modEnvToPitch;
@@ -1581,7 +1636,14 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 		{
 			float fres = tmpInitialFilterFc + v->modlfo.level * tmpModLfoToFilterFc + v->modenv.level * tmpModEnvToFilterFc;
 			/* when the cutoff has not moved since the last chunk (modulation envelope in sustain / finished) the coefficients are still valid */
-			if (fres != v->lpFres) { tsf_voice_lowpass_cutoff(&tmpLowpass, fres, tmpSampleRate); v->lpFres = fres; }
+			if (fres != v->lpFres || tmpLowpass.a0 < 0.0f)
+			{
+				const TSF_BOOL wasActive = tmpLowpass.active;
+				tsf_voice_lowpass_cutoff(&tmpLowpass, fres, tmpSampleRate);
+				if (tmpLowpass.isControlled && tmpLowpass.active && !wasActive && v->lpFres != TSF_NOT_SOUNDED)
+					tsf_voice_lowpass_adapt(&tmpLowpass, TSF_NULL, tsf_sample(input, inputF, (unsigned int)(useFP ? (double)phase * (1.0 / 4294967296.0) : tmpSourceSamplePosition)));
+				v->lpFres = fres;
+			}
 		}
 
 		if (dynamicPitchRatio)
@@ -1615,8 +1677,8 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 						tsf_u64 avail = loopEndFP - phase;
 						tsf_u64 steps = (avail - 1) / phaseInc + 1;
 						int cnt = steps < (tsf_u64)rem ? (int)steps : rem;
-						if (mode == TSF_MONO) { tsf_render_span_mono(input, &phase, phaseInc, outL, cnt, gainMono, &tmpLowpass, tmpLowpass.active); outL += cnt; }
-						else { tsf_render_span_stereo_i(input, &phase, phaseInc, outL, cnt, gainLeft, gainRight, &tmpLowpass, tmpLowpass.active); outL += cnt * 2; }
+						if (mode == TSF_MONO) { tsf_render_span_mono(input, inputF, &phase, phaseInc, outL, cnt, gainMono, &tmpLowpass, tmpLowpass.active); outL += cnt; }
+						else { tsf_render_span_stereo_i(input, inputF, &phase, phaseInc, outL, cnt, gainLeft, gainRight, &tmpLowpass, tmpLowpass.active); outL += cnt * 2; }
 						while (phase >= loopWrapFP) phase -= loopLenFP;
 						rem -= cnt;
 					}
@@ -1624,8 +1686,8 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 					{
 						unsigned int pos = (unsigned int)(phase >> 32);
 						float alpha = (float)((unsigned int)phase) * (1.0f / 4294967296.0f);
-						float s0 = input[pos];
-						float val = s0 + (input[tmpLoopStart] - s0) * alpha;
+						float s0 = tsf_sample(input, inputF, pos);
+						float val = s0 + (tsf_sample(input, inputF, tmpLoopStart) - s0) * alpha;
 						if (tmpLowpass.active) val = tsf_voice_lowpass_process(&tmpLowpass, val);
 						if (mode == TSF_MONO) *outL++ += val * gainMono;
 						else { *outL++ += val * gainLeft; *outL++ += val * gainRight; }
@@ -1644,13 +1706,13 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 						tsf_u64 avail = sampleLastFP - phase;
 						tsf_u64 steps = (avail - 1) / phaseInc + 1;
 						int cnt = steps < (tsf_u64)rem ? (int)steps : rem;
-						if (mode == TSF_MONO) { tsf_render_span_mono(input, &phase, phaseInc, outL, cnt, gainMono, &tmpLowpass, tmpLowpass.active); outL += cnt; }
-						else { tsf_render_span_stereo_i(input, &phase, phaseInc, outL, cnt, gainLeft, gainRight, &tmpLowpass, tmpLowpass.active); outL += cnt * 2; }
+						if (mode == TSF_MONO) { tsf_render_span_mono(input, inputF, &phase, phaseInc, outL, cnt, gainMono, &tmpLowpass, tmpLowpass.active); outL += cnt; }
+						else { tsf_render_span_stereo_i(input, inputF, &phase, phaseInc, outL, cnt, gainLeft, gainRight, &tmpLowpass, tmpLowpass.active); outL += cnt * 2; }
 						rem -= cnt;
 					}
 					else
 					{
-						float val = input[(unsigned int)(phase >> 32)];
+						float val = tsf_sample(input, inputF, (unsigned int)(phase >> 32));
 						if (tmpLowpass.active) val = tsf_voice_lowpass_process(&tmpLowpass, val);
 						if (mode == TSF_MONO) *outL++ += val * gainMono;
 						else { *outL++ += val * gainLeft; *outL++ += val * gainRight; }
@@ -1677,8 +1739,8 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 				unsigned int pos = (unsigned int)tmpSourceSamplePosition;
 				unsigned int nextPos = (pos >= tmpLoopEnd && isLooping ? tmpLoopStart : (pos + 1 < region->end ? pos + 1 : pos));
 				float alpha = (float)(tmpSourceSamplePosition - pos);
-				float s0 = input[pos];
-				float val = s0 + (input[nextPos] - s0) * alpha;
+				float s0 = tsf_sample(input, inputF, pos);
+				float val = s0 + (tsf_sample(input, inputF, nextPos) - s0) * alpha;
 				if (tmpLowpass.active) val = tsf_voice_lowpass_process(&tmpLowpass, val);
 				if (mode == TSF_STEREO_INTERLEAVED) { *outL++ += val * gainLeft; *outL++ += val * gainRight; }
 				else if (mode == TSF_STEREO_UNWEAVED) { *outL++ += val * gainLeft; *outR++ += val * gainRight; }
@@ -1702,6 +1764,7 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 /* ---- Lane renderer: many voices side by side (AVX2+FMA) ---------------------------------------------------------------------
    tsf_voice_render_ex vectorises along time, where the lowpass recurrence, the gathers and the per-chunk setup dominate. Here one SIMD lane is one
    voice, so the recurrence vectorises as it stands (same transposed direct form II as the scalar loop, valid for every cutoff and Q).
+     tsf_lanes_add_until  as below, for a voice that is released at sample `stop` of the block (-1 = not).
      tsf_lanes_add    per voice: runs envelopes/LFOs, stores one (a0,b1,b2,gain) set per effect chunk and the interpolated input.
      tsf_lanes_flush  filters up to TSF_LANES voices at once and mixes them into outL/outR.
    Every voice keeps its own effect grid (tsf_voice.fxPos): its samples are stored shifted by fxPos so that chunk edges line up across lanes, and
@@ -1714,15 +1777,28 @@ static void tsf_voice_render_ex(tsf* f, struct tsf_voice* v, float* outputBuffer
 #define TSF_LANES_MAXN 512 /* longest block */
 #define TSF_LANES_FX TSF_RENDER_EFFECTSAMPLEBLOCK
 #define TSF_LANES_CHUNKS (TSF_LANES_MAXN / TSF_LANES_FX + 1)
+/* Shared filters of one key. The filter is linear, so voices with the same coefficients and pan can be summed first and filtered once. A fixed cutoff
+   gets a filter of its own coefficients; a moving one crossfades between the two nearest of a fixed grid (error about -40 dB). A voice may change
+   between its own filter and a shared one: its state is added to the shared one, and what it leaves there rings out. That is only smooth while the
+   cutoff stays about the same, so voices swept by MIDI filter controllers keep their own filter. */
+#define TSF_BANK_FILTERS 48
+#define TSF_BANK_CENTS 300 /* grid of the moving cutoffs */
+#define TSF_BANK_FIXED (-0x7fffffff) /* grid value of a filter with a fixed cutoff */
+struct tsf_bank_filter { struct tsf_voice_lowpass lowpass; float panL, panR; int grid; unsigned key; TSF_BOOL used; };
+struct tsf_bank { int count; struct tsf_bank_filter filters[TSF_BANK_FILTERS]; };
+
 struct tsf_lanes
 {
+	struct tsf_bank* bank; /* if set, filtered voices are collected for its filters (tsf_bank_begin / tsf_bank_end) instead of taking a lane */
+	int bankHint; /* the filter found last */
+	float bankInput[TSF_BANK_FILTERS][TSF_LANES_MAXN];
 	int count, frames;
 	unsigned int fixed; /* bit per lane: the cutoff is not modulated, the coefficients come from the voice instead of cents[][] */
 	float cents[TSF_LANES_CHUNKS][TSF_LANES];
 	float a0[TSF_LANES_CHUNKS][TSF_LANES], b1[TSF_LANES_CHUNKS][TSF_LANES], b2[TSF_LANES_CHUNKS][TSF_LANES], gain[TSF_LANES_CHUNKS][TSF_LANES];
 	float z1[TSF_LANES], z2[TSF_LANES], panL[TSF_LANES], panR[TSF_LANES];
 	int shift[TSF_LANES];
-	struct tsf_voice* voice[TSF_LANES];
+	struct tsf_voice_lowpass* lowpass[TSF_LANES];
 	float rate;
 	float x[TSF_LANES][TSF_LANES_MAXN + TSF_LANES_FX + 32]; /* input, overwritten with the filtered output */
 };
@@ -1767,22 +1843,68 @@ TSF_AVX2_INLINE __m256 tsf_lanes_interp8(const float* input, const float* seamBa
 	__m256 alpha = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(rel, _mm256_set1_epi32(0x0FFFFFFF))), _mm256_set1_ps(1.0f / 268435456.0f));
 	return _mm256_fmadd_ps(_mm256_sub_ps(s1, s0), alpha, s0);
 }
-TSF_AVX2_INLINE tsf_u64 tsf_lanes_interp(const float* input, tsf_u64 phase, tsf_u64 inc, float* out, int n, TSF_BOOL loop, unsigned int loopStart, unsigned int loopEnd, int wide)
+/* The same for 16 bit samples. */
+TSF_AVX2_INLINE __m256 tsf_lanes_interp8_16(const short* input, const short* seamBase, unsigned int seamAt, tsf_u64 phase, tsf_u64 inc, __m256i steps, int wide)
+{
+	unsigned int pos = (unsigned int)(phase >> 32);
+	const short *direct = input + pos, *copied = seamBase + (tsf_u64)(pos - seamAt), *src = (pos >= seamAt ? copied : direct);
+	__m256i rel, pairs; /* pairs: the two samples to blend, in one 32 bit element */
+	if (wide == 2)
+	{
+		/* samples too far apart for a shuffle */
+		const tsf_u64 fr = phase & 0xFFFFFFFFu; int at[8];
+		for (int i = 0; i < 8; i++) TSF_MEMCPY(&at[i], src + ((fr + (tsf_u64)i * inc) >> 32), 4);
+		pairs = _mm256_loadu_si256((const __m256i*)at);
+		rel = _mm256_srli_epi32(_mm256_add_epi32(steps, _mm256_set1_epi32((int)(unsigned int)phase)), 4); /* steps: fraction of i * inc in .32 here */
+	}
+	else if (wide)
+	{
+		/* up to a pitch ratio of 2, the samples for 4 results are within 8: one shuffle in each half */
+		const tsf_u64 half = (phase & 0xFFFFFFFFu) + 4 * inc;
+		rel = _mm256_add_epi32(steps, _mm256_setr_m128i(_mm_set1_epi32((int)((unsigned int)phase >> 4)), _mm_set1_epi32((int)((unsigned int)half >> 4))));
+		__m256i at = _mm256_shuffle_epi8(_mm256_srli_epi32(rel, 28), _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12, 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12));
+		at = _mm256_add_epi8(_mm256_add_epi8(at, at), _mm256_set1_epi32(0x03020100));
+		pairs = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)src)), _mm_loadu_si128((const __m128i*)(src + (unsigned int)(half >> 32))), 1), at);
+	}
+	else
+	{
+		/* up to a pitch ratio of 1 they are within 9: make all 8 pairs, then pick */
+		rel = _mm256_add_epi32(steps, _mm256_set1_epi32((int)((unsigned int)phase >> 4)));
+		pairs = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)src)), _mm_loadu_si128((const __m128i*)(src + 4)), 1),
+			_mm256_setr_epi8(0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 8, 9, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 8, 9));
+		pairs = _mm256_permutevar8x32_epi32(pairs, _mm256_srli_epi32(rel, 28));
+	}
+	/* blend with 15 bit weights: w for the second sample, 32767 - w for the first */
+	__m256i w = _mm256_and_si256(_mm256_srli_epi32(rel, 13), _mm256_set1_epi32(0x7FFF));
+	w = _mm256_xor_si256(_mm256_or_si256(_mm256_slli_epi32(w, 16), w), _mm256_set1_epi32(0x7FFF));
+	return _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, w)), _mm256_set1_ps(TSF_SAMPLE_SCALE / 32767.0f));
+}
+/* The driver for both kinds of samples: reads in16 or inF, depending on is16. */
+TSF_AVX2_INLINE tsf_u64 tsf_lanes_interp(const short* in16, const float* inF, TSF_BOOL is16, tsf_u64 phase, tsf_u64 inc, float* out, int n, TSF_BOOL loop, unsigned int loopStart, unsigned int loopEnd, int wide)
 {
 	const __m256i iota = wide == 1 ? _mm256_setr_epi32(0, 1, 2, 3, 0, 1, 2, 3) : _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
 	const __m256i steps = _mm256_mullo_epi32(iota, _mm256_set1_epi32(wide == 2 ? (int)(unsigned int)inc : (int)(inc >> 4)));
 	const tsf_u64 wrapAt = ((tsf_u64)loopEnd + 1) << 32, loopLen = (tsf_u64)(loopEnd - loopStart + 1) << 32;
 	const unsigned int reach = (wide == 2 ? 72 : 24), seamAt = loop ? loopEnd - (reach - 1) : 0xFFFFFFFFu; /* groups starting here or later use the seam copy */
-	float seam[144]; const float* seamBase = input;
+	short seam16[144]; float seamF[144]; const short* base16 = in16; const float* baseF = inF;
 	if (loop)
 	{
 		for (unsigned int k = 0; k < reach; k += 8)
 		{
-			_mm256_storeu_ps(seam + k, _mm256_loadu_ps(input + seamAt + k));
-			_mm256_storeu_ps(seam + reach + k, _mm256_loadu_ps(input + loopStart + k));
+			if (!is16)
+			{
+				_mm256_storeu_ps(seamF + k, _mm256_loadu_ps(inF + seamAt + k));
+				_mm256_storeu_ps(seamF + reach + k, _mm256_loadu_ps(inF + loopStart + k));
+			}
+			else
+			{
+				_mm_storeu_si128((__m128i*)(seam16 + k), _mm_loadu_si128((const __m128i*)(in16 + seamAt + k)));
+				_mm_storeu_si128((__m128i*)(seam16 + reach + k), _mm_loadu_si128((const __m128i*)(in16 + loopStart + k)));
+			}
 		}
-		seamBase = seam;
+		base16 = seam16; baseF = seamF;
 	}
+	#define TSF_INTERP8(P) (!is16 ? tsf_lanes_interp8(inF, baseF, seamAt, P, inc, steps, wide) : tsf_lanes_interp8_16(in16, base16, seamAt, P, inc, steps, wide))
 	#define TSF_WRAP(P) (loop && (P) >= wrapAt ? (P) - loopLen : (P))
 	/* two groups per step: the wrap of the phase is the only thing one iteration waits for from the one before */
 	const tsf_u64 inc8 = inc * 8, inc16 = inc * 16;
@@ -1790,26 +1912,36 @@ TSF_AVX2_INLINE tsf_u64 tsf_lanes_interp(const float* input, tsf_u64 phase, tsf_
 	for (; i + 16 <= n; i += 16)
 	{
 		const tsf_u64 mid = phase + inc8, next = phase + inc16;
-		_mm256_storeu_ps(out + i, tsf_lanes_interp8(input, seamBase, seamAt, phase, inc, steps, wide));
-		_mm256_storeu_ps(out + i + 8, tsf_lanes_interp8(input, seamBase, seamAt, TSF_WRAP(mid), inc, steps, wide));
+		_mm256_storeu_ps(out + i, TSF_INTERP8(phase));
+		_mm256_storeu_ps(out + i + 8, TSF_INTERP8(TSF_WRAP(mid)));
 		phase = TSF_WRAP(next);
 	}
 	for (; i < n; i += 8)
 	{
 		const tsf_u64 next = phase + inc * (tsf_u64)(n - i < 8 ? n - i : 8);
-		_mm256_storeu_ps(out + i, tsf_lanes_interp8(input, seamBase, seamAt, phase, inc, steps, wide));
+		_mm256_storeu_ps(out + i, TSF_INTERP8(phase));
 		phase = TSF_WRAP(next);
 	}
 	#undef TSF_WRAP
+	#undef TSF_INTERP8
 	return phase;
 }
-TSF_AVX2_FN static tsf_u64 tsf_lanes_interp_run(const float* input, tsf_u64 phase, tsf_u64 inc, float* out, int n, TSF_BOOL loop, unsigned int loopStart, unsigned int loopEnd)
+/* All arguments that decide between code paths are constants here, so that each case gets a loop of its own. */
+TSF_AVX2_INLINE tsf_u64 tsf_lanes_interp_cases(const short* in16, const float* inF, TSF_BOOL is16, tsf_u64 phase, tsf_u64 inc, float* out, int n, TSF_BOOL loop, unsigned int loopStart, unsigned int loopEnd)
 {
 	if (inc > ((tsf_u64)2 << 32))
-		return loop ? tsf_lanes_interp(input, phase, inc, out, n, 1, loopStart, loopEnd, 2) : tsf_lanes_interp(input, phase, inc, out, n, 0, 0, 0, 2);
+		return loop ? tsf_lanes_interp(in16, inF, is16, phase, inc, out, n, 1, loopStart, loopEnd, 2) : tsf_lanes_interp(in16, inF, is16, phase, inc, out, n, 0, 0, 0, 2);
 	if (inc <= ((tsf_u64)1 << 32))
-		return loop ? tsf_lanes_interp(input, phase, inc, out, n, 1, loopStart, loopEnd, 0) : tsf_lanes_interp(input, phase, inc, out, n, 0, 0, 0, 0);
-	return loop ? tsf_lanes_interp(input, phase, inc, out, n, 1, loopStart, loopEnd, 1) : tsf_lanes_interp(input, phase, inc, out, n, 0, 0, 0, 1);
+		return loop ? tsf_lanes_interp(in16, inF, is16, phase, inc, out, n, 1, loopStart, loopEnd, 0) : tsf_lanes_interp(in16, inF, is16, phase, inc, out, n, 0, 0, 0, 0);
+	return loop ? tsf_lanes_interp(in16, inF, is16, phase, inc, out, n, 1, loopStart, loopEnd, 1) : tsf_lanes_interp(in16, inF, is16, phase, inc, out, n, 0, 0, 0, 1);
+}
+TSF_AVX2_FN static tsf_u64 tsf_lanes_interp_16(const short* input, tsf_u64 phase, tsf_u64 inc, float* out, int n, TSF_BOOL loop, unsigned int loopStart, unsigned int loopEnd)
+{
+	return tsf_lanes_interp_cases(input, TSF_NULL, 1, phase, inc, out, n, loop, loopStart, loopEnd);
+}
+TSF_AVX2_FN static tsf_u64 tsf_lanes_interp_f(const float* input, tsf_u64 phase, tsf_u64 inc, float* out, int n, TSF_BOOL loop, unsigned int loopStart, unsigned int loopEnd)
+{
+	return tsf_lanes_interp_cases(TSF_NULL, input, 0, phase, inc, out, n, loop, loopStart, loopEnd);
 }
 
 /* Same, from memory: the 128 bit halves are paired by the loads, which saves the 8 cross-lane shuffles. */
@@ -1868,7 +2000,7 @@ TSF_AVX2_INLINE void tsf_lanes_coefs(const float* cents, const float* qInv, floa
 	#undef TSF_PD
 }
 
-/* Fills a0/b1/b2 of all chunks from cents[][]; rows whose cutoffs did not move are copied. */
+/* Fills a0/b1/b2 of all chunks from cents[][]; rows whose cutoffs are still within tsf_lanesCents of the last computed ones are copied. */
 TSF_AVX2_FN static void tsf_lanes_setup(struct tsf_lanes* B, int lanes)
 {
 	int chunks = B->frames / TSF_LANES_FX + 1;
@@ -1877,15 +2009,19 @@ TSF_AVX2_FN static void tsf_lanes_setup(struct tsf_lanes* B, int lanes)
 		unsigned int fixed = B->fixed >> g & 255u;
 		if (fixed == 255u) continue;
 		struct tsf_voice_lowpass keep[8]; float q[8];
-		for (int l = 0; l < 8; l++) { q[l] = (g + l < B->count ? B->voice[g + l]->lowpass.QInv : 1.0f); if (fixed >> l & 1) { keep[l].a0 = B->a0[0][g + l]; keep[l].b1 = B->b1[0][g + l]; keep[l].b2 = B->b2[0][g + l]; } }
+		for (int l = 0; l < 8; l++) { q[l] = (g + l < B->count ? B->lowpass[g + l]->QInv : 1.0f); if (fixed >> l & 1) { keep[l].a0 = B->a0[0][g + l]; keep[l].b1 = B->b1[0][g + l]; keep[l].b2 = B->b2[0][g + l]; } }
+		__m256 used = _mm256_setzero_ps();
 		for (int c = 0; c < chunks; c++)
 		{
 			__m256 now = _mm256_loadu_ps(B->cents[c] + g);
-			if (c && _mm256_movemask_ps(_mm256_cmp_ps(now, _mm256_loadu_ps(B->cents[c - 1] + g), _CMP_NEQ_UQ)) == 0)
+			__m256 moved = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_sub_ps(now, used));
+			/* the voice keeps the last row together with its cutoff, so that one has to match */
+			if (c && _mm256_movemask_ps(_mm256_cmp_ps(moved, _mm256_set1_ps(c == chunks - 1 ? 0.0f : tsf_lanesCents), _CMP_NLE_UQ)) == 0)
 			{
 				_mm256_storeu_ps(B->a0[c] + g, _mm256_loadu_ps(B->a0[c - 1] + g)); _mm256_storeu_ps(B->b1[c] + g, _mm256_loadu_ps(B->b1[c - 1] + g)); _mm256_storeu_ps(B->b2[c] + g, _mm256_loadu_ps(B->b2[c - 1] + g));
 				continue;
 			}
+			used = now;
 			tsf_lanes_coefs(B->cents[c] + g, q, B->rate, B->a0[c] + g, B->b1[c] + g, B->b2[c] + g);
 			for (unsigned int l = 0; fixed >> l; l++) if (fixed >> l & 1) { B->a0[c][g + l] = keep[l].a0; B->b1[c][g + l] = keep[l].b1; B->b2[c][g + l] = keep[l].b2; }
 		}
@@ -1958,7 +2094,7 @@ TSF_AVX2_FN static void tsf_lanes_flush(struct tsf_lanes* B, float* TSF_RESTRICT
 	for (int l = 0; l < count; l++)
 	{
 		src[l] = B->x[l] + B->shift[l];
-		struct tsf_voice_lowpass* lp = &B->voice[l]->lowpass; const int last = frames / TSF_LANES_FX;
+		struct tsf_voice_lowpass* lp = B->lowpass[l]; const int last = frames / TSF_LANES_FX;
 		lp->z1 = B->z1[l]; lp->z2 = B->z2[l]; lp->a0 = B->a0[last][l]; lp->a1 = 2.0f * lp->a0; lp->b1 = B->b1[last][l]; lp->b2 = B->b2[last][l];
 		samePan &= (B->panL[l] == B->panL[0] && B->panR[l] == B->panR[0]);
 	}
@@ -1997,9 +2133,132 @@ TSF_AVX2_FN static void tsf_lanes_direct(const struct tsf_lanes* B, int lane, in
 	}
 }
 
-/* Takes voice v for samples start..frames-1 of the block; 0 = not possible, voice untouched. The caller flushes when B->count == TSF_LANES.
+/* The filter for v's pan and coefficients (grid = TSF_BANK_FIXED) or for its pan, Q and cutoff grid * TSF_BANK_CENTS; added if missing, -1 if full. */
+static int tsf_bank_find(struct tsf_lanes* B, const struct tsf_voice* v, int grid)
+{
+	struct tsf_bank* bank = B->bank; const struct tsf_voice_lowpass* lp = &v->lowpass; struct tsf_bank_filter* F;
+	const TSF_BOOL fixed = (grid == TSF_BANK_FIXED);
+	unsigned h[4], key; int i;
+	memcpy(&h[0], &v->panFactorLeft, 4); memcpy(&h[1], &v->panFactorRight, 4); h[2] = (unsigned)grid; memcpy(&h[3], &lp->QInv, 4);
+	if (fixed) { memcpy(&h[2], &lp->b1, 4); memcpy(&h[3], &lp->b2, 4); }
+	key = (((h[0] * 31u + h[1]) * 2654435761u ^ h[2]) * 2246822519u ^ h[3]) * 3266489917u;
+	#define TSF_BANK_MATCH(I) (F = &bank->filters[I], F->key == key && F->grid == grid && F->panL == v->panFactorLeft && F->panR == v->panFactorRight && \
+		(fixed ? F->lowpass.a0 == lp->a0 && F->lowpass.b1 == lp->b1 && F->lowpass.b2 == lp->b2 : F->lowpass.QInv == lp->QInv))
+	i = B->bankHint;
+	if (i >= bank->count || !TSF_BANK_MATCH(i))
+	{
+		for (i = 0; i < bank->count; i++) if (TSF_BANK_MATCH(i)) break;
+		if (i == bank->count)
+		{
+			if (i == TSF_BANK_FILTERS) return -1;
+			bank->count++; F = &bank->filters[i];
+			F->key = key; F->grid = grid; F->used = TSF_FALSE; F->panL = v->panFactorLeft; F->panR = v->panFactorRight;
+			F->lowpass = *lp; F->lowpass.z1 = F->lowpass.z2 = 0.0f;
+			if (!fixed) tsf_voice_lowpass_setup(&F->lowpass, tsf_cents2Hertz((float)grid * TSF_BANK_CENTS) / B->rate);
+		}
+		B->bankHint = i;
+	}
+	#undef TSF_BANK_MATCH
+	F = &bank->filters[i];
+	if (!F->used) { F->used = TSF_TRUE; memset(B->bankInput[i], 0, (size_t)B->frames * sizeof(float)); }
+	return i;
+}
+
+TSF_AVX2_INLINE void tsf_bank_mix(float* TSF_RESTRICT out, const float* TSF_RESTRICT x, int n, float gain)
+{
+	const __m256 g = _mm256_set1_ps(gain); int i = 0;
+	for (; i + 8 <= n; i += 8) _mm256_storeu_ps(out + i, _mm256_fmadd_ps(_mm256_loadu_ps(x + i), g, _mm256_loadu_ps(out + i)));
+	for (; i < n; i++) out[i] += x[i] * gain;
+}
+
+static void tsf_bank_take_state(struct tsf_voice_lowpass* to, const struct tsf_voice_lowpass* from, float gain) { to->z1 += from->z1 * gain; to->z2 += from->z2 * gain; }
+
+/* Adds n samples x of a filtered voice from sample `start` of the block on. Its gains (and cutoffs, if moving) are in B from chunk c on, the first
+   chunk holds `head` samples. Returns 0 without doing anything if there may not be enough free filters. */
+TSF_AVX2_FN static int tsf_bank_add(struct tsf_lanes* B, struct tsf_voice* v, int lane, int c, const float* x, int start, int head, int n, TSF_BOOL moving)
+{
+	struct tsf_bank_filter* F = B->bank->filters; int i, end;
+	if (!moving)
+	{
+		const int at = tsf_bank_find(B, v, TSF_BANK_FIXED);
+		if (at < 0) return 0;
+		tsf_bank_take_state(&F[at].lowpass, &v->lowpass, B->gain[c][lane]);
+		for (i = 0, end = head; i < n; i = end, end += TSF_LANES_FX, c++)
+		{
+			if (end > n) end = n;
+			tsf_bank_mix(B->bankInput[at] + start + i, x + i, end - i, B->gain[c][lane]);
+		}
+	}
+	else
+	{
+		int grid = TSF_BANK_FIXED, lo = 0, hi = 0;
+		if (B->bank->count > TSF_BANK_FILTERS - 2) return 0;
+		for (i = 0, end = head; i < n; i = end, end += TSF_LANES_FX, c++)
+		{
+			const float pos = B->cents[c][lane] * (1.0f / TSF_BANK_CENTS), below = floorf(pos), toHi = pos - below, gain = B->gain[c][lane];
+			if (end > n) end = n;
+			if ((int)below != grid)
+			{
+				const int newLo = tsf_bank_find(B, v, (int)below), newHi = tsf_bank_find(B, v, (int)below + 1);
+				grid = (int)below;
+				if (newLo >= 0 && newHi >= 0) { lo = newLo; hi = newHi; } /* else full in the middle of a fast sweep: stay on the last two */
+			}
+			if (!i) { tsf_bank_take_state(&F[lo].lowpass, &v->lowpass, gain * (1.0f - toHi)); tsf_bank_take_state(&F[hi].lowpass, &v->lowpass, gain * toHi); }
+			tsf_bank_mix(B->bankInput[lo] + start + i, x + i, end - i, gain * (1.0f - toHi));
+			if (toHi > 0.0f) tsf_bank_mix(B->bankInput[hi] + start + i, x + i, end - i, gain * toHi);
+		}
+	}
+	v->lowpass.z1 = v->lowpass.z2 = 0.0f;
+	return 1;
+}
+
+/* Before the voices of a key: forgets the filters that have rung out. collect: voices may use the bank in this block. */
+static void tsf_bank_begin(struct tsf_lanes* B, struct tsf_bank* bank, int frames, float rate, TSF_BOOL collect)
+{
+	int i, n = 0;
+	for (i = 0; i < bank->count; i++)
+	{
+		const struct tsf_bank_filter* F = &bank->filters[i];
+		if (!F->used && fabsf(F->lowpass.z1) < 1e-6f && fabsf(F->lowpass.z2) < 1e-6f) continue;
+		if (n != i) bank->filters[n] = *F;
+		bank->filters[n++].used = TSF_FALSE;
+	}
+	bank->count = n;
+	B->bank = (collect && frames <= TSF_LANES_MAXN ? bank : TSF_NULL); B->bankHint = 0;
+	if (!B->count) { B->frames = frames; B->rate = rate; }
+}
+
+/* Gives the next lane the filter lp; fixed: with its coefficients for all chunks. Input and gains are the caller's. */
+static void tsf_lanes_set_filter(struct tsf_lanes* B, struct tsf_voice_lowpass* lp, TSF_BOOL fixed, int chunks, int shift, float panL, float panR)
+{
+	const int lane = B->count++;
+	if (fixed)
+	{
+		B->fixed |= 1u << lane;
+		for (int k = 0; k < chunks; k++) { B->cents[k][lane] = 0.0f; B->a0[k][lane] = lp->a0; B->b1[k][lane] = lp->b1; B->b2[k][lane] = lp->b2; }
+	}
+	B->z1[lane] = lp->z1; B->z2[lane] = lp->z2; B->shift[lane] = shift; B->panL[lane] = panL; B->panR[lane] = panR; B->lowpass[lane] = lp;
+}
+
+/* After them: runs the filters, each in a lane like a voice. */
+static void tsf_bank_end(struct tsf_lanes* B, struct tsf_bank* bank, float* outL, float* outR)
+{
+	const int frames = B->frames, chunks = frames / TSF_LANES_FX + 1; int i, k;
+	for (i = 0; i < bank->count; i++)
+	{
+		struct tsf_bank_filter* F = &bank->filters[i]; const int lane = B->count;
+		if (F->used) memcpy(B->x[lane], B->bankInput[i], (size_t)frames * sizeof(float));
+		else memset(B->x[lane], 0, (size_t)frames * sizeof(float));
+		for (k = 0; k < chunks; k++) B->gain[k][lane] = 1.0f;
+		tsf_lanes_set_filter(B, &F->lowpass, TSF_TRUE, chunks, 0, F->panL, F->panR);
+		if (B->count == TSF_LANES) tsf_lanes_flush(B, outL, outR);
+	}
+	B->bank = TSF_NULL;
+}
+
+/* Takes voice v for samples start..frames-1 of the block; 0 = not possible, voice untouched; 1 = its filter state is in a lane until the next flush; 2 = done. Flushes when all lanes are taken.
    outL/outR: the mix the batch goes to (a voice without a filter is mixed at once). */
-static int tsf_lanes_add(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int start, int frames, float* outL, float* outR)
+static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int start, int stop, int frames, float* outL, float* outR)
 {
 	if (tsf_has_avx2 < 0) tsf_has_avx2 = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
 	const struct tsf_region* region = v->region;
@@ -2007,29 +2266,32 @@ static int tsf_lanes_add(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int s
 	const TSF_BOOL looping = (v->loopStart < v->loopEnd && v->loopEnd < region->end);
 	const TSF_BOOL dynamicPitch = (region->modLfoToPitch || region->modEnvToPitch || region->vibLfoToPitch);
 	if (!tsf_has_avx2 || n <= 0 || frames > TSF_LANES_MAXN || frames % TSF_LANES_FX || (start && v->fxPos) || rate < 40000.0f) return 0;
+	if (stop >= 0 && looping && region->loop_mode == TSF_LOOPMODE_SUSTAIN) return 0; /* the release ends its loop */
 	const double maxRatio = (!looping || (v->loopEnd - v->loopStart >= 128 && v->loopEnd >= 72) ? 8.0 : 2.0);
 	if (!(v->sourceSamplePosition >= 0.0) || (!dynamicPitch && !(v->pitchRatio > 1e-6 && v->pitchRatio <= maxRatio))) return 0;
 	if (looping ? (v->loopEnd - v->loopStart < 32 || v->loopEnd < 24 || v->sourceSamplePosition >= (double)v->loopEnd + 1.0)
 	            : (v->sourceSamplePosition + n * (dynamicPitch ? maxRatio : v->pitchRatio) + 1.0 >= (double)region->end)) return 0;
 
 	const TSF_BOOL dynamicLowpass = (region->modLfoToFilterFc || region->modEnvToFilterFc), dynamicGain = (region->modLfoToVolume != 0);
-	const TSF_BOOL updateModEnv = (region->modEnvToFilterFc || region->modEnvToPitch), updateVibLFO = (v->viblfo.delta && region->vibLfoToPitch);
-	const TSF_BOOL updateModLFO = (v->modlfo.delta && (region->modLfoToFilterFc || region->modLfoToVolume || region->modLfoToPitch));
+	const TSF_BOOL updateModEnv = (region->modEnvToFilterFc || region->modEnvToPitch), updateVibLFO = (region->vibLfoToPitch && v->viblfo.delta);
+	const TSF_BOOL updateModLFO = ((region->modLfoToFilterFc || region->modLfoToVolume || region->modLfoToPitch) && v->modlfo.delta);
 	const int shift = (v->fxPos + n) % TSF_LANES_FX, at = frames + shift - n, first = at / TSF_LANES_FX, chunks = frames / TSF_LANES_FX + 1;
 	const int head = (n < TSF_LANES_FX - v->fxPos ? n : TSF_LANES_FX - v->fxPos);
 	const tsf_u64 inc = dynamicPitch ? 0 : (tsf_u64)(v->pitchRatio * 4294967296.0);
 	tsf_u64 phase = (tsf_u64)(v->sourceSamplePosition * 4294967296.0);
 	float* x = B->x[lane] + at;
-	int c, done = 0, alive = 1, filtered;
+	int c, done = 0, alive = 1, filtered, scaleFrom = 0, scaleTo = 0; float scale = 1.0f;
+	#define TSF_INTERP(PHASE, INC, OUT, N) (f->floatSamples ? tsf_lanes_interp_f(f->floatSamples, PHASE, INC, OUT, N, looping, v->loopStart, v->loopEnd) \
+		: tsf_lanes_interp_16(f->fontSamples, PHASE, INC, OUT, N, looping, v->loopStart, v->loopEnd))
 
 	TSF_BOOL moving = dynamicLowpass; float lastCents = 0.0f; /* moving: coefficients come from cents[][] */
-	float ampEnd = 0.0f, modEnd = 0.0f; TSF_BOOL steady = (!dynamicPitch && !dynamicGain && !updateModLFO && v->ampenv.samplesUntilNextSegment > n && (!updateModEnv || v->modenv.samplesUntilNextSegment > n));
+	float ampEnd = 0.0f, modEnd = 0.0f; TSF_BOOL steady = (stop < 0 && !dynamicPitch && !dynamicGain && !updateModLFO && v->ampenv.samplesUntilNextSegment > n && (!updateModEnv || v->modenv.samplesUntilNextSegment > n));
 	if (steady)
 	{
 		/* The usual case: both envelopes stay inside their segment for the whole block. */
 		const struct tsf_voice_envelope *amp = &v->ampenv, *mod = &v->modenv;
 		const int tail = (n - head) % TSF_LANES_FX, body = first + 1 + (n - head) / TSF_LANES_FX;
-		const float baseCents = (float)region->initialFilterFc, toCents = (float)region->modEnvToFilterFc, noteGain = v->noteGain;
+		const float baseCents = (float)(region->initialFilterFc + v->lowpass.controlCents), toCents = (float)region->modEnvToFilterFc, noteGain = v->noteGain;
 		const float modStep = updateModEnv ? mod->slope * TSF_LANES_FX : 0.0f;
 		float level = amp->level, mlevel = mod->level;
 		B->gain[first][lane] = noteGain * level; B->cents[first][lane] = baseCents + mlevel * toCents;
@@ -2079,47 +2341,91 @@ static int tsf_lanes_add(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int s
 			TSF_BOOL on = v->lowpass.active;
 			if (dynamicLowpass)
 			{
-				float cents = (float)region->initialFilterFc + v->modlfo.level * (float)region->modLfoToFilterFc + v->modenv.level * (float)region->modEnvToFilterFc;
+				const float cents = tsf_voice_cutoff_cents(v);
 				on = (cents <= 13500.0f); B->cents[c][lane] = lastCents = cents;
 			}
 			double ratio = 1.0;
 			if (dynamicPitch) ratio = tsf_timecents2Secsd(v->pitchInputTimecents + (v->modlfo.level * (float)region->modLfoToPitch + v->viblfo.level * (float)region->vibLfoToPitch + v->modenv.level * (float)region->modEnvToPitch)) * v->pitchOutputFactor;
 			if ((filtered >= 0 && filtered != on) || !(ratio > 1e-6 && ratio <= maxRatio)) { v->ampenv = ampenv0; v->modenv = modenv0; v->modlfo = modlfo0; v->viblfo = viblfo0; return 0; }
 			filtered = on;
-			if (dynamicPitch) phase = tsf_lanes_interp_run(f->fontSamples, phase, (tsf_u64)(ratio * 4294967296.0), x + done, cnt, looping, v->loopStart, v->loopEnd);
+			if (dynamicPitch) phase = TSF_INTERP(phase, (tsf_u64)(ratio * 4294967296.0), x + done, cnt);
 			if (dynamicGain) noteGain = tsf_decibelsToGain(v->noteGainDB + v->modlfo.level * ((float)region->modLfoToVolume * 0.1f));
 			B->gain[c][lane] = noteGain * v->ampenv.level;
-			tsf_voice_envelope_process(&v->ampenv, cnt, rate);
-			if (updateModEnv) tsf_voice_envelope_process(&v->modenv, cnt, rate);
+			if (stop >= 0 && stop - start < done + cnt)
+			{
+				/* released in this chunk: the envelopes change at the exact sample. The chunk gets the gain from there on; the samples before are scaled to theirs. */
+				const int before = (stop - start > done ? stop - start - done : 0); const float levelBefore = v->ampenv.level;
+				if (before) { tsf_voice_envelope_process(&v->ampenv, before, rate); if (updateModEnv) tsf_voice_envelope_process(&v->modenv, before, rate); }
+				if (before && v->ampenv.level > levelBefore * 0.001f && v->ampenv.segment < TSF_SEGMENT_DONE)
+				{
+					scaleFrom = done; scaleTo = done + before; scale = levelBefore / v->ampenv.level; /* not from the gains, they can be 0 */
+					B->gain[c][lane] = noteGain * v->ampenv.level;
+				}
+				if (v->ampenv.segment < TSF_SEGMENT_DONE) tsf_voice_end(f, v);
+				tsf_voice_envelope_process(&v->ampenv, cnt - before, rate);
+				if (updateModEnv) tsf_voice_envelope_process(&v->modenv, cnt - before, rate);
+				stop = -1;
+			}
+			else
+			{
+				tsf_voice_envelope_process(&v->ampenv, cnt, rate);
+				if (updateModEnv) tsf_voice_envelope_process(&v->modenv, cnt, rate);
+			}
 			if (updateModLFO) tsf_voice_lfo_process(&v->modlfo, cnt);
 			if (updateVibLFO) tsf_voice_lfo_process(&v->viblfo, cnt);
 			done += cnt;
 			if (v->ampenv.segment == TSF_SEGMENT_DONE || (v->ampenv.segment == TSF_SEGMENT_RELEASE && !dynamicGain && v->ampenv.level * noteGain < tsf_releaseKill)) { alive = 0; c++; break; }
 		}
 	}
-	if (!dynamicPitch) phase = tsf_lanes_interp_run(f->fontSamples, phase, inc, x, done, looping, v->loopStart, v->loopEnd);
+	if (!dynamicPitch) phase = TSF_INTERP(phase, inc, x, done);
+	#undef TSF_INTERP
+	for (int i = scaleFrom; i < scaleTo; i++) x[i] *= scale;
 
-	if (!filtered) tsf_lanes_direct(B, lane, first, x, head, done, v->panFactorLeft, v->panFactorRight, outL + start, outR + start);
+	if (filtered && !moving && v->lowpass.a0 < 0.0f) tsf_voice_lowpass_cutoff(&v->lowpass, v->lpFres, rate);
+	if (filtered && B->bank && !v->lowpass.isControlled && tsf_bank_add(B, v, lane, first, x, start, head, done, moving))
+	{
+		if (moving) { v->lowpass.active = TSF_TRUE; v->lpFres = lastCents; v->lowpass.a0 = -1.0f; moving = TSF_FALSE; } /* coefficients are left stale (a0 < 0); a filter controller may still replace them */
+	}
+	else if (!filtered) tsf_lanes_direct(B, lane, first, x, head, done, v->panFactorLeft, v->panFactorRight, outL + start, outR + start);
 	else
 	{
 		/* chunks outside the voice: silent, and the cutoff repeats so that the batch can reuse the neighbouring coefficients */
 		for (int k = 0; k < first; k++) { B->gain[k][lane] = 0.0f; B->cents[k][lane] = B->cents[first][lane]; }
 		for (int k = c; k < chunks; k++) { B->gain[k][lane] = 0.0f; B->cents[k][lane] = B->cents[c - 1][lane]; }
-		if (!moving)
-		{
-			B->fixed |= 1u << lane;
-			for (int k = 0; k < chunks; k++) { B->cents[k][lane] = 0.0f; B->a0[k][lane] = v->lowpass.a0; B->b1[k][lane] = v->lowpass.b1; B->b2[k][lane] = v->lowpass.b2; }
-		}
 		if (first) memset(B->x[lane], 0, (size_t)at * sizeof(float)); /* not started yet: the filter idles on silence */
-		B->z1[lane] = v->lowpass.z1; B->z2[lane] = v->lowpass.z2; B->shift[lane] = shift;
-		B->panL[lane] = v->panFactorLeft; B->panR[lane] = v->panFactorRight;
-		B->voice[lane] = v; B->frames = frames; B->rate = rate; B->count = lane + 1;
+		if (moving && v->lowpass.isControlled && !v->lowpass.active && v->lpFres != TSF_NOT_SOUNDED)
+		{
+			/* the cutoff has come down into range since the last block */
+			tsf_voice_lowpass_cutoff(&v->lowpass, B->cents[first][lane], rate);
+			tsf_voice_lowpass_adapt(&v->lowpass, TSF_NULL, x[0]);
+		}
+		tsf_lanes_set_filter(B, &v->lowpass, !moving, chunks, shift, v->panFactorLeft, v->panFactorRight);
+		B->frames = frames; B->rate = rate;
 	}
 	if (moving) { v->lowpass.active = (TSF_BOOL)filtered; v->lpFres = lastCents; } /* tsf_lanes_flush stores the matching coefficients */
 	v->fxPos = shift; v->sourceSamplePosition = (double)phase * (1.0 / 4294967296.0);
 	if (!alive) tsf_voice_kill(v);
+	if (B->count == lane) return 2;
+	if (B->count == TSF_LANES) tsf_lanes_flush(B, outL, outR);
 	return 1;
 }
+static int tsf_lanes_add(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int start, int frames, float* outL, float* outR)
+{
+	return tsf_lanes_add_until(f, B, v, start, -1, frames, outL, outR);
+}
+#else
+/* Not on this target: every voice is refused, so callers need no case of their own for it. */
+#define TSF_LANES_MAXN 512
+struct tsf_bank { int count; };
+struct tsf_lanes { struct tsf_bank* bank; };
+static void tsf_lanes_flush(struct tsf_lanes* B, float* outL, float* outR) { (void)B, (void)outL, (void)outR; }
+static void tsf_bank_begin(struct tsf_lanes* B, struct tsf_bank* bank, int frames, float rate, TSF_BOOL collect) { (void)B, (void)bank, (void)frames, (void)rate, (void)collect; }
+static void tsf_bank_end(struct tsf_lanes* B, struct tsf_bank* bank, float* outL, float* outR) { (void)B, (void)bank, (void)outL, (void)outR; }
+static int tsf_lanes_add_until(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int start, int stop, int frames, float* outL, float* outR)
+{
+	(void)f, (void)B, (void)v, (void)start, (void)stop, (void)frames, (void)outL, (void)outR; return 0;
+}
+static int tsf_lanes_add(tsf* f, struct tsf_lanes* B, struct tsf_voice* v, int start, int frames, float* outL, float* outR) { return tsf_lanes_add_until(f, B, v, start, -1, frames, outL, outR); }
 #endif
 
 static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, int numSamples)
@@ -2139,7 +2445,8 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	struct tsf_riffchunk chunkList;
 	struct tsf_hydra hydra;
 	void* rawBuffer = TSF_NULL;
-	float* floatBuffer = TSF_NULL;
+	float* floatBuffer = TSF_NULL; /* decoded Ogg Vorbis, before it is converted */
+	short* samples = TSF_NULL;
 	tsf_u32 smplCount = 0;
 
 	if (!tsf_riffchunk_read(TSF_NULL, &chunkHead, stream) || !TSF_FourCCEquals(chunkHead.id, "sfbk"))
@@ -2186,9 +2493,9 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 						#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 						|| TSF_FourCCEquals(chunk.id, "smpo")
 						#endif
-					) && !rawBuffer && !floatBuffer && chunk.size >= sizeof(short))
+					) && !rawBuffer && !floatBuffer && !samples && chunk.size >= sizeof(short))
 				{
-					if (!tsf_load_samples(&rawBuffer, &floatBuffer, &smplCount, &chunk, stream)) goto out_of_memory;
+					if (!tsf_load_samples(&rawBuffer, &floatBuffer, &samples, &smplCount, &chunk, stream)) goto out_of_memory;
 				}
 				else stream->skip(stream->data, chunk.size);
 			}
@@ -2199,7 +2506,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	{
 		//if (e) *e = TSF_INVALID_INCOMPLETE;
 	}
-	else if (!rawBuffer && !floatBuffer)
+	else if (!rawBuffer && !floatBuffer && !samples)
 	{
 		//if (e) *e = TSF_INVALID_NOSAMPLEDATA;
 	}
@@ -2207,13 +2514,20 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	{
 		#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
 		if (!floatBuffer && !tsf_decode_sf3_samples(rawBuffer, &floatBuffer, &smplCount, &hydra)) goto out_of_memory;
+		if (!(samples = (short*)TSF_MALLOC((smplCount + TSF_SAMPLE_PADDING) * sizeof(short)))) goto out_of_memory;
+		for (unsigned int k = 0; k < smplCount; k++)
+		{
+			const float x = floatBuffer[k] * 32767.0f;
+			samples[k] = (short)(x >= 32767.0f ? 32767 : x <= -32768.0f ? -32768 : (int)(x < 0 ? x - 0.5f : x + 0.5f));
+		}
+		TSF_MEMSET(samples + smplCount, 0, TSF_SAMPLE_PADDING * sizeof(short));
 		#endif
 		res = (tsf*)TSF_MALLOC(sizeof(tsf));
 		if (res) TSF_MEMSET(res, 0, sizeof(tsf));
 		if (!res || !tsf_load_presets(res, &hydra, smplCount)) goto out_of_memory;
 		res->outSampleRate = 44100.0f;
-		res->fontSamples = floatBuffer;
-		floatBuffer = TSF_NULL; // don't free below
+		res->fontSamples = samples;
+		samples = TSF_NULL; // don't free below
 	}
 	if (0)
 	{
@@ -2225,7 +2539,7 @@ TSFDEF tsf* tsf_load(struct tsf_stream* stream)
 	TSF_FREE(hydra.phdrs); TSF_FREE(hydra.pbags); TSF_FREE(hydra.pmods);
 	TSF_FREE(hydra.pgens); TSF_FREE(hydra.insts); TSF_FREE(hydra.ibags);
 	TSF_FREE(hydra.imods); TSF_FREE(hydra.igens); TSF_FREE(hydra.shdrs);
-	TSF_FREE(rawBuffer);   TSF_FREE(floatBuffer);
+	TSF_FREE(rawBuffer);   TSF_FREE(floatBuffer); TSF_FREE(samples);
 	return res;
 }
 
@@ -2269,7 +2583,7 @@ TSFDEF void tsf_reset(tsf* f)
 {
 	struct tsf_voice *v = f->voices, *vEnd = v + f->voiceNum;
 	for (; v != vEnd; v++)
-		if (v->playingPreset != -1 && (v->ampenv.segment < TSF_SEGMENT_RELEASE || v->ampenv.parameters.release))
+		if (v->playingPreset != -1 && (v->ampenv.segment < TSF_SEGMENT_RELEASE || v->ampParams.release))
 			tsf_voice_endquick(f, v);
 	if (f->channels) { TSF_FREE(f->channels); f->channels = TSF_NULL; }
 }
@@ -2416,7 +2730,7 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 		// Setup envelopes.
 		tsf_voice_envelope_setup(&voice->ampenv, &region->ampenv, key, midiVelocity, TSF_TRUE, f->outSampleRate);
 		tsf_voice_envelope_setup(&voice->modenv, &region->modenv, key, midiVelocity, TSF_FALSE, f->outSampleRate);
-		voice->fxPos = 0; voice->lpFres = -1e30f;
+		voice->fxPos = 0; voice->lpFres = TSF_NOT_SOUNDED;
 
 		// Setup lowpass filter.
 		lowpassFc = (region->initialFilterFc <= 13500 ? tsf_cents2Hertz((float)region->initialFilterFc) / f->outSampleRate : 1.0f);
@@ -2424,6 +2738,7 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 		voice->lowpass.QInv = 1.0 / TSF_POW(10.0, (lowpassFilterQDB / 20.0));
 		voice->lowpass.z1 = voice->lowpass.z2 = 0;
 		voice->lowpass.active = (lowpassFc < 0.499f);
+		voice->lowpass.isControlled = TSF_FALSE; voice->lowpass.controlCents = 0;
 		if (voice->lowpass.active) tsf_voice_lowpass_setup(&voice->lowpass, lowpassFc);
 
 		// Setup LFO filters.
@@ -2757,7 +3072,7 @@ TSFDEF void tsf_channel_sounds_off_all(tsf* f, int channel)
 {
 	struct tsf_voice *v = f->voices, *vEnd = v + f->voiceNum;
 	for (; v != vEnd; v++)
-		if (v->playingPreset != -1 && v->playingChannel == channel && (v->ampenv.segment < TSF_SEGMENT_RELEASE || v->ampenv.parameters.release))
+		if (v->playingPreset != -1 && v->playingChannel == channel && (v->ampenv.segment < TSF_SEGMENT_RELEASE || v->ampParams.release))
 			tsf_voice_endquick(f, v);
 }
 

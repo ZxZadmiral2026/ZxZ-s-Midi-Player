@@ -10,8 +10,8 @@ int main(void)
 #if defined(TSF_HAVE_AVX2_DISPATCH)
 	if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))) { puts("no AVX2+FMA on this CPU: nothing to compare"); return 0; }
 	enum { N = 200000 };
-	float* in = malloc(N * sizeof(float)); srand(7);
-	for (int i = 0; i < N; i++) in[i] = (float)(sin(i * 0.05) * 0.5 + sin(i * 0.31) * 0.3 + ((rand() / (double)RAND_MAX) - 0.5) * 0.2);
+	short* in = malloc(N * sizeof(short)); srand(7);
+	for (int i = 0; i < N; i++) in[i] = (short)(32767 * (sin(i * 0.05) * 0.5 + sin(i * 0.31) * 0.3 + ((rand() / (double)RAND_MAX) - 0.5) * 0.2));
 	double worst = 0, worstRel = 0, wRef = 0, wAvx = 0; double bkA[10] = {0}, bkR[10] = {0}; long long runs = 0;
 	for (int t = 0; t < 4000; t++)
 	{
@@ -26,12 +26,12 @@ int main(void)
 		float r[256]; for (int i = 0; i < cnt; i++) r[i] = a[i];
 		{ /* double-precision truth */
 			double d[256], z1 = lp.z1, z2 = lp.z2; tsf_u64 pp = ph0; for (int i = 0; i < cnt; i++) d[i] = a[i];
-			for (int i = 0; i < cnt; i++) { unsigned pos = (unsigned)(pp >> 32); double al = (double)(int)((unsigned)pp >> 1) / 2147483648.0; double x = in[pos] + ((double)in[pos + 1] - in[pos]) * al;
+			for (int i = 0; i < cnt; i++) { unsigned pos = (unsigned)(pp >> 32); double al = (double)(int)((unsigned)pp >> 1) / 2147483648.0; double x = (in[pos] + ((double)in[pos + 1] - in[pos]) * al) / 32767.0;
 				if (lp.active) { double y = x * lp.a0 + z1; z1 = x * lp.a1 + z2 - lp.b1 * y; z2 = x * lp.a0 - lp.b2 * y; x = y; } d[i] += x * gain; pp += inc; }
 			for (int i = 0; i < cnt; i++) r[i] = (float)d[i];
 		}
-		tsf_render_span_mono_ref(in, &phA, inc, a, cnt, gain, &lp, lp.active);
-		tsf_render_span_mono(in, &phB, inc, b, cnt, gain, &lq, lq.active);
+		tsf_render_span_mono_ref(in, 0, &phA, inc, a, cnt, gain, &lp, lp.active);
+		tsf_render_span_mono(in, 0, &phB, inc, b, cnt, gain, &lq, lq.active);
 		if (phA != phB) { printf("PHASE MISMATCH run %d\n", t); return 1; }
 		double peak = 0; for (int i = 0; i < cnt; i++) if (fabs(a[i]) > peak) peak = fabs(a[i]);
 		for (int i = 0; i < cnt; i++) { double eref = fabs(a[i] - r[i]) / (peak > 1e-3 ? peak : 1), eavx = fabs(b[i] - r[i]) / (peak > 1e-3 ? peak : 1); if (eref > wRef) wRef = eref; if (eavx > wAvx) wAvx = eavx; { int bi = (int)(lp.b2 * 10); if (bi < 0) bi = 0; if (bi > 9) bi = 9; if (eavx > bkA[bi]) bkA[bi] = eavx; if (eref > bkR[bi]) bkR[bi] = eref; } double e = fabs(a[i] - b[i]); if (e > worst) worst = e; if (peak > 1e-3 && e / peak > worstRel) worstRel = e / peak; }

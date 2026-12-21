@@ -67,7 +67,7 @@ static float computeSlotLevel(VoiceSlot *slot) {
         } else if (!slot->isReleasing && voice->ampenv.segment <= TSF_SEGMENT_ATTACK) {
             env = 1.f;
         } else {
-            env = voice->ampenv.level;
+            env = voiceEnvelopeLevel(vi);
         }
         int isLooped = (voice->region->loop_mode != TSF_LOOPMODE_NONE &&
                         voice->region->loop_start < voice->region->loop_end);
@@ -97,7 +97,7 @@ static inline float computeSlotPriority(VoiceSlot *slot) {
     return level * (1.f + 1.f / (1.f + (float)age * (1.f / 240.f)));
 }
 
-/* Binary min-heap over KeyVoiceRing slots (used when STEAL == 1). */
+/* Binary min-heap over KeyVoiceRing slots. */
 static inline void keyRingSwapHeap(KeyVoiceRing *ring, int a, int b) {
     uint16_t slotA = ring->heap[a];
     uint16_t slotB = ring->heap[b];
@@ -212,17 +212,13 @@ static inline VoiceSlot *newestSlotOnKey(int key) {
     if (ring->count == 0) {
         return NULL;
     }
-#if STEAL == 1
     int idx = (ring->lastSlotIndex >= 0 && ring->lastSlotIndex < ring->count)
                   ? ring->lastSlotIndex
                   : ring->count - 1;
     return &ring->slots[idx];
-#else
-    return &ring->slots[(ring->head + ring->count - 1) % MAXL];
-#endif
 }
 
-/* Queue an exact in-block replacement on voice `voiceIdx` (fuses retriggers closer than effRetrigMin). */
+/* Queue an exact in-block replacement on voice `voiceIdx` (fuses retriggers closer than RMIN). */
 static void queueVoiceRetrig(int key, int voiceIdx, int channelIdx, int offset, int velocity,
                              float gain, double advanceSamples, int fadeSamples,
                              const RegionInfo *info, int preReleaseOffset) {
@@ -234,7 +230,7 @@ static void queueVoiceRetrig(int key, int voiceIdx, int channelIdx, int offset, 
     if (vt->retrigTail >= 0) {
         PendingRetrig *prev = &audioEngine.retrigs[key][vt->retrigTail];
         int queueFull = (audioEngine.numRetrigs[key] >= RMAX);
-        int tooClose = (offset >= prev->offset && offset - prev->offset < audioEngine.effRetrigMin);
+        int tooClose = (offset >= prev->offset && offset - prev->offset < RMIN);
         if (queueFull || tooClose) {
             float prevAmp = prev->gain * velocityCurve(prev->velocity);
             float newAmp = gain * velocityCurve(velocity);
@@ -279,12 +275,12 @@ static void queueVoiceRetrig(int key, int voiceIdx, int channelIdx, int offset, 
 }
 
 /* Proactive overlap reduction: if >= 2 quiet released slots exist, fold the weaker one's RMS energy into the survivor. */
-static void fuseQuietReleasedSlots(int key, int effLayers) {
+static void fuseQuietReleasedSlots(int key) {
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
     if (ring->count < 2) {
         return;
     }
-    int minSlots = effLayers > 4 ? effLayers / 2 : 4;
+    int minSlots = audioEngine.layers > 4 ? audioEngine.layers / 2 : 4;
     if (ring->count < minSlots) {
         return;
     }
@@ -292,7 +288,7 @@ static void fuseQuietReleasedSlots(int key, int effLayers) {
     int first = -1;
     int second = -1;
     for (int i = 0; i < ring->count; i++) {
-        VoiceSlot *slot = &ring->slots[(ring->head + i) % MAXL];
+        VoiceSlot *slot = &ring->slots[i];
         if (!slot->isReleasing) {
             continue;
         }
@@ -305,7 +301,7 @@ static void fuseQuietReleasedSlots(int key, int effLayers) {
             const struct tsf_voice *voice = &audioEngine.soundFont->voices[vi];
             if (!audioEngine.voiceTiming[vi].fresh &&
                 voice->ampenv.segment == TSF_SEGMENT_RELEASE &&
-                voice->ampenv.level < 0.18f) {
+                voiceEnvelopeLevel(vi) < 0.18f) {
                 isQuiet = 1;
                 break;
             }
@@ -324,8 +320,8 @@ static void fuseQuietReleasedSlots(int key, int effLayers) {
         return;
     }
 
-    VoiceSlot *a = &ring->slots[(ring->head + first) % MAXL];
-    VoiceSlot *b = &ring->slots[(ring->head + second) % MAXL];
+    VoiceSlot *a = &ring->slots[first];
+    VoiceSlot *b = &ring->slots[second];
     float levelA = computeSlotLevel(a);
     float levelB = computeSlotLevel(b);
     if (levelA < levelB) {
@@ -341,49 +337,20 @@ static void fuseQuietReleasedSlots(int key, int effLayers) {
         }
         float dGainDB = tsf_gainToDecibels(ratio);
         for (int j = 0; j < a->numVoices; j++) {
-            if (!slotVoiceValid(a, j)) {
+            int vi = slotVoiceForChange(a, j);
+            if (vi < 0) {
                 continue;
             }
-            int vi = a->voiceIndices[j];
-            struct tsf_voice *voice = &audioEngine.soundFont->voices[vi];
-            audioEngine.voiceTiming[vi].baseGainDB += dGainDB;
-            voice->noteGainDB = audioEngine.voiceTiming[vi].baseGainDB + audioEngine.channels[a->channel].gainDB;
-            voice->noteGain = (audioEngine.channels[a->channel].gain > 1e-6f)
-                                  ? tsf_decibelsToGain(voice->noteGainDB)
-                                  : 0.f;
-            audioEngine.voiceTiming[vi].scale *= ratio;
+            VoiceTiming *vt = &audioEngine.voiceTiming[vi];
+            vt->baseGainDB += dGainDB;
+            vt->scale *= ratio;
+            applyChannelGainToVoice(&audioEngine.soundFont->voices[vi], vt->baseGainDB, &audioEngine.channels[a->channel]);
         }
         a->levelBlock = -1;
-#if STEAL == 1
         keyRingHeapUpdate(ring, first);
-#endif
     }
     slotQuickFadeNow(b);
     audioEngine.keyMergedCount[key]++;
-}
-
-static inline unsigned hashNoteAbs(long long absClock, int key) {
-    unsigned h = (unsigned)absClock * 2654435761u ^ (unsigned)key * 40503u;
-    h ^= h >> 15;
-    h *= 2246822519u;
-    h ^= h >> 13;
-    return h;
-}
-
-static inline int computeMergeWindowSamples(long long absClock, int key) {
-    unsigned h = hashNoteAbs(absClock, key);
-    return (int)(MERGE_MS * RATE / 1000 * (0.5 + (h & 1023) / 1024.0));
-}
-
-static void removeSlotFromRing(KeyVoiceRing *ring, int pick) {
-#if STEAL == 1
-    keyRingSwapRemove(ring, pick);
-#else
-    for (int i = pick; i + 1 < ring->count; i++) {
-        ring->slots[(ring->head + i) % MAXL] = ring->slots[(ring->head + i + 1) % MAXL];
-    }
-    ring->count--;
-#endif
 }
 
 /* Replace a stolen slot in-place with bounded crossfade tails so voice count never overflows. */
@@ -406,16 +373,16 @@ static int replaceSlotInPlace(int key, KeyVoiceRing *ring, int pick, VoiceSlot *
     }
 
     for (int i = 0; i < victim->numVoices; i++) {
-        if (!slotVoiceValid(victim, i)) {
+        int vi = slotVoiceForChange(victim, i);
+        if (vi < 0) {
             continue;
         }
-        int vi = victim->voiceIndices[i];
         if (replaced < need) {
+            audioEngine.voiceLoop[vi].endSec = endSec;
             long long gap = absClock - ring->lastStartClock;
-            int tailCap = audioEngine.effTailMax > 0 ? audioEngine.effTailMax : TAIL_MAX;
             int fade;
-            if (gap >= tailCap / 2) {
-                fade = tailCap;
+            if (gap >= TAIL_MAX / 2) {
+                fade = TAIL_MAX;
             } else if (gap * 2 < FADE_MIN) {
                 fade = FADE_MIN;
             } else {
@@ -446,19 +413,10 @@ static int replaceSlotInPlace(int key, KeyVoiceRing *ring, int pick, VoiceSlot *
     victim->sustainHeld = 0;
     victim->sostenutoHeld = 0;
     victim->startClock = absClock;
-    victim->mergeWindow = computeMergeWindowSamples(absClock, key);
     ring->lastStartClock = absClock;
 
-#if STEAL == 1
     ring->lastSlotIndex = pick;
     keyRingHeapUpdate(ring, pick);
-#else
-    VoiceSlot copy = *victim;
-    for (int i = pick; i + 1 < ring->count; i++) {
-        ring->slots[(ring->head + i) % MAXL] = ring->slots[(ring->head + i + 1) % MAXL];
-    }
-    ring->slots[(ring->head + ring->count - 1) % MAXL] = copy;
-#endif
     audioEngine.keyMergedCount[key] += 1 + mergedAdd;
     return replaced;
 }
@@ -487,10 +445,7 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
     const KeyRegionList *kr = &audioEngine.presets[presetIdx].keyRegions[key];
     const RegionInfo *match[MAXR];
     int need = 0;
-    int maxR = (audioEngine.effMaxRegions > 0 && audioEngine.effMaxRegions < audioEngine.regionsPerSlot)
-                   ? audioEngine.effMaxRegions
-                   : audioEngine.regionsPerSlot;
-    for (int i = 0; i < kr->count && need < maxR; i++) {
+    for (int i = 0; i < kr->count && need < audioEngine.regionsPerSlot; i++) {
         const struct tsf_region *rg = kr->regions[i]->region;
         if (velocity >= rg->lovel && velocity <= rg->hivel) {
             match[need++] = kr->regions[i];
@@ -501,15 +456,11 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
     }
 
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
-    float carryLevel = 0.f;
-    int effLayers = (audioEngine.effLayers > 0 && audioEngine.effLayers < audioEngine.layers)
-                        ? audioEngine.effLayers
-                        : audioEngine.layers;
     if (audioEngine.freeVoiceTop[key] < need) {
         reclaimKeyVoices(key);
     }
 
-    if (ring->count >= effLayers || audioEngine.freeVoiceTop[key] < need) {
+    if (ring->count >= audioEngine.layers || audioEngine.freeVoiceTop[key] < need) {
         if (ring->count == 0) {
             return 0;
         }
@@ -518,31 +469,9 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
             return 0;
         }
 
-        int pick = 0;
-#if STEAL == 1
         keyRingEnsureHeap(ring);
-        pick = ring->heap[0];
+        int pick = ring->heap[0];
         VoiceSlot *victim = &ring->slots[pick];
-#else
-        for (int i = 0; i < ring->count; i++) {
-            if (ring->slots[(ring->head + i) % MAXL].isReleasing) {
-                pick = i;
-                break;
-            }
-        }
-        VoiceSlot *victim = &ring->slots[(ring->head + pick) % MAXL];
-#endif
-
-        int allFresh = (victim->numVoices > 0);
-        for (int i = 0; i < victim->numVoices; i++) {
-            if (slotVoiceValid(victim, i) && !audioEngine.voiceTiming[victim->voiceIndices[i]].fresh) {
-                allFresh = 0;
-                break;
-            }
-        }
-        if (EXACT) {
-            allFresh = 0;
-        }
 
         int validCount = 0;
         for (int i = 0; i < victim->numVoices; i++) {
@@ -551,52 +480,22 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
             }
         }
 
-        if (allFresh) {
-            carryLevel = computeSlotLevel(victim);
-            for (int i = 0; i < victim->numVoices; i++) {
-                if (slotVoiceValid(victim, i)) {
-                    audioEngine.soundFont->voices[victim->voiceIndices[i]].playingPreset = -1;
-                }
-            }
-            removeSlotFromRing(ring, pick);
-            reclaimKeyVoices(key);
-            audioEngine.keyMergedCount[key] += 1 + mergedAdd;
-        } else if (audioEngine.freeVoiceTop[key] >= need && validCount < need) {
-            carryLevel = 0.f;
-            if (EXACT) {
-                long long gap = absClock - ring->lastStartClock;
-                int fadeMax = (audioEngine.effTailMax > 0 && audioEngine.effTailMax < FADE_MAX)
-                                  ? audioEngine.effTailMax
-                                  : FADE_MAX;
-                int fade;
-                if (gap >= fadeMax / 8) {
-                    fade = fadeMax;
-                } else if (gap * 8 < FADE_MIN) {
-                    fade = FADE_MIN;
-                } else {
-                    fade = (int)gap * 8;
-                }
-                slotQuickFadeAt(victim, delaySamples, fade);
-            } else {
-                slotQuickFadeNow(victim);
-            }
-            removeSlotFromRing(ring, pick);
-            audioEngine.keyMergedCount[key] += 1 + mergedAdd;
-        } else {
+        if (audioEngine.freeVoiceTop[key] < need || validCount >= need) {
             return replaceSlotInPlace(key, ring, pick, victim, channelIdx, velocity, endSec, gain,
                                       delaySamples, advanceSamples, absClock, match, need, mergedAdd);
         }
-
-        if (audioEngine.freeVoiceTop[key] < need) {
-            return 0;
+        long long gap = absClock - ring->lastStartClock;
+        int fade;
+        if (gap >= TAIL_MAX / 8) {
+            fade = TAIL_MAX;
+        } else if (gap * 8 < FADE_MIN) {
+            fade = FADE_MIN;
+        } else {
+            fade = (int)gap * 8;
         }
-    }
-
-    float combinedAmp = velAmp * gain;
-    combinedAmp = sqrtf(combinedAmp * combinedAmp + carryLevel * carryLevel);
-    gain = combinedAmp / velAmp;
-    if (gain > GMAX) {
-        gain = GMAX;
+        slotQuickFadeAt(victim, delaySamples, fade);
+        keyRingSwapRemove(ring, pick);
+        audioEngine.keyMergedCount[key] += 1 + mergedAdd;
     }
 
     VoiceSlot slot = {
@@ -605,7 +504,6 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
         .cachedLevel = velAmp * gain,
         .levelBlock  = (int)audioEngine.blockSerial,
         .startClock  = absClock,
-        .mergeWindow = computeMergeWindowSamples(absClock, key),
         .kickBlock   = -1,
         .channel     = (uint8_t)channelIdx
     };
@@ -613,16 +511,11 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
         return 0;
     }
     if (slot.numVoices > 0) {
-#if STEAL == 1
         int idx = ring->count++;
         ring->slots[idx] = slot;
         ring->lastSlotIndex = idx;
         ring->lastStartClock = absClock;
         keyRingHeapPush(ring, idx);
-#else
-        ring->slots[(ring->head + ring->count++) % MAXL] = slot;
-        ring->lastStartClock = absClock;
-#endif
     }
     if (mergedAdd > 0) {
         audioEngine.keyMergedCount[key] += mergedAdd;
@@ -635,7 +528,6 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
 static void tendKeySlots(int key, double cutoffSec, int releaseAll) {
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
     int kept = 0;
-#if STEAL == 1
     int removed = 0;
     for (int i = 0; i < ring->count; i++) {
         VoiceSlot *slot = &ring->slots[i];
@@ -668,30 +560,6 @@ static void tendKeySlots(int key, double cutoffSec, int releaseAll) {
         ring->lastSlotIndex = kept - 1;
     }
     ring->count = kept;
-#else
-    for (int i = 0; i < ring->count; i++) {
-        VoiceSlot *slot = &ring->slots[(ring->head + i) % MAXL];
-        if (!slot->isReleasing) {
-            if (releaseAll) {
-                slotReleaseAt(slot, 0);
-            } else if (slot->endSec <= cutoffSec) {
-                const ChannelState *ch = &audioEngine.channels[slot->channel];
-                if (ch->sustain) {
-                    slot->sustainHeld = 1;
-                } else if (!slot->sostenutoHeld) {
-                    slotReleaseAt(slot, blockSampleOffset(slot->endSec));
-                }
-            }
-        }
-        if (slotIsAlive(slot)) {
-            if (kept != i) {
-                ring->slots[(ring->head + kept) % MAXL] = *slot;
-            }
-            kept++;
-        }
-    }
-    ring->count = kept;
-#endif
 }
 
 /* Apply dirty per-channel CC/pitch/pan/filter/sustain/sostenuto updates to active slots on `key`. */
@@ -699,13 +567,10 @@ static void syncKeyChannelStates(int key) {
     if (!audioEngine.dirtyChannelMask || !audioEngine.soundFont || !audioEngine.voicesPerKey) {
         return;
     }
+    loopSyncChannels(key);
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
     for (int i = 0; i < ring->count; i++) {
-#if STEAL == 1
         VoiceSlot *slot = &ring->slots[i];
-#else
-        VoiceSlot *slot = &ring->slots[(ring->head + i) % MAXL];
-#endif
         int chIdx = slot->channel & 15;
         if (!(audioEngine.dirtyChannelMask & (1 << chIdx))) {
             continue;
@@ -730,9 +595,7 @@ static void syncKeyChannelStates(int key) {
                              !ch->sustain && !slot->sostenutoHeld);
         if (!slot->isReleasing && shouldRelease) {
             slotReleaseAt(slot, 0);
-#if STEAL == 1
             keyRingHeapUpdate(ring, i);
-#endif
         }
         if (ch->dirtyGain || ch->dirtyPan || ch->dirtyPitch || ch->dirtyFilter) {
             for (int j = 0; j < slot->numVoices; j++) {
@@ -742,19 +605,10 @@ static void syncKeyChannelStates(int key) {
                 int vi = slot->voiceIndices[j];
                 struct tsf_voice *voice = &audioEngine.soundFont->voices[vi];
                 const VoiceTiming *vt = &audioEngine.voiceTiming[vi];
-                if (ch->dirtyGain) {
-                    voice->noteGainDB = vt->baseGainDB + ch->gainDB;
-                    voice->noteGain = (ch->gain > 1e-6f) ? tsf_decibelsToGain(voice->noteGainDB) : 0.f;
-                }
-                if (ch->dirtyPan) {
-                    applyChannelPanToVoice(voice, vt, ch);
-                }
-                if (ch->dirtyPitch) {
-                    voice->pitchInputTimecents = vt->basePitchTC + ch->pitchSemis * 100.0;
-                    voice->pitchRatio = tsf_timecents2Secsd(voice->pitchInputTimecents) * voice->pitchOutputFactor;
-                }
+                applyChannelChangesToVoice(voice, vt, ch); /* loopSyncChannels has done the same to the groups, so merged voices can stay */
                 if (ch->dirtyFilter) {
-                    applyChannelFilterToVoice(voice, vt, ch);
+                    loopLeave(vi);
+                    applyChannelFilterToVoice(voice, vt, ch, vt->fresh);
                 }
             }
         }
@@ -779,8 +633,9 @@ static void kickVoiceSlot(int key, VoiceSlot *slot, int offset, float amp) {
         slot->kickCount++;
     }
     for (int i = 0; i < slot->numVoices; i++) {
-        if (slotVoiceValid(slot, i)) {
-            VoiceTiming *vt = &audioEngine.voiceTiming[slot->voiceIndices[i]];
+        int vi = slotVoiceForChange(slot, i);
+        if (vi >= 0) {
+            VoiceTiming *vt = &audioEngine.voiceTiming[vi];
             vt->kickFirst = slot->kickFirst;
             vt->kickCount = slot->kickCount;
         }
@@ -823,13 +678,7 @@ static void emitNoteEvent(int key, int channelIdx, int velocity, float gain, flo
         return;
     }
 
-    long long absClock = audioEngine.sampleClock + offset;
     VoiceSlot *last = newestSlotOnKey(key);
-    if (!EXACT && last && !last->isReleasing && absClock - last->startClock < last->mergeWindow && slotIsAlive(last)) {
-        if (endSec > last->endSec) last->endSec = endSec;
-        kickVoiceSlot(key, last, offset, velocityCurve(velocity) * gain);
-        return;
-    }
     if (*trigsLeft <= 0 && last && !last->isReleasing && slotIsAlive(last)) {
         if (endSec > last->endSec) last->endSec = endSec;
         kickVoiceSlot(key, last, offset, velocityCurve(velocity) * gain);
@@ -890,12 +739,11 @@ static void advanceKeyNotes(int key) {
         if (audioEngine.dirtyChannelMask) {
             syncKeyChannelStates(key);
         }
-        fuseQuietReleasedSlots(key, audioEngine.effLayers);
+        fuseQuietReleasedSlots(key);
     }
 
     int trigsLeft = MAX_KEY_TRIGS;
-    int coalW = audioEngine.effCoalesceWidth;
-    double bucketSec = (double)(coalW > 0 ? coalW : BUCKET_SAMP) * audioEngine.blockSpeed / RATE;
+    double bucketSec = (double)BUCKET_SAMP * audioEngine.blockSpeed / RATE;
     int useSfDrums = (audioEngine.soundFont && audioEngine.hasDrumKit);
 
     while (i < keyTrack->len && noteCursorAt(cursor, keyTrack, i)->startSec < limitSec) {
@@ -903,7 +751,7 @@ static void advanceKeyNotes(int key) {
         double firstOffset = (firstNote->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed;
 
         /* Fast path: when the next note is at least KMIN samples away, emit exact onset. */
-        if (coalW == 0 && trigsLeft > 0) {
+        if (trigsLeft > 0) {
             const Note *nextNote = (i + 1 < keyTrack->len) ? noteCursorAt(cursor, keyTrack, i + 1) : NULL;
             int farEnough = !nextNote || nextNote->startSec >= limitSec ||
                             (nextNote->startSec - firstNote->startSec) * RATE / audioEngine.blockSpeed >= KMIN;
@@ -930,9 +778,8 @@ static void advanceKeyNotes(int key) {
 
         /* Coalescing bucket aligned to the absolute sample clock. */
         long long abs0 = audioEngine.sampleClock + (firstOffset <= 0.0 ? 0 : (long long)firstOffset);
-        int bucketWidth = coalW > 0 ? coalW : KMIN;
-        long long bucketIdx = abs0 / bucketWidth;
-        double bucketEnd = (double)((bucketIdx + 1) * bucketWidth - audioEngine.sampleClock)
+        long long bucketIdx = abs0 / KMIN;
+        double bucketEnd = (double)((bucketIdx + 1) * KMIN - audioEngine.sampleClock)
                                * audioEngine.blockSpeed / RATE + audioEngine.blockStartPos;
         if (bucketEnd > limitSec) {
             bucketEnd = limitSec;
@@ -1023,6 +870,8 @@ static void advanceKeyNotes(int key) {
     audioEngine.nextNoteIndex[key] = i;
     if (audioEngine.soundFont && audioEngine.voicesPerKey) {
         tendKeySlots(key, limitSec, 0);
+        reclaimKeyVoices(key); /* here rather than in renderAllVoices, so that it runs in parallel too */
+        audioEngine.keyReclaimed[key] = 1;
     }
 }
 
@@ -1052,8 +901,9 @@ static void advanceSongBlock(int frames) {
     applyMidiEventsUpTo(eventLimit);
 
     audioEngine.numIngestKeys = 0;
-    int needParallel = 0;
+    int needParallel = 0, sounding = 0;
     for (int key = 0; key < 128; key++) {
+        sounding += audioEngine.activeVoiceCount[key];
         const KeyTrack *kt = &audioEngine.song->keys[key];
         uint32_t nextIdx = audioEngine.nextNoteIndex[key];
         int hasEvents = (nextIdx < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx)->startSec < audioEngine.blockEventLimit);
@@ -1071,7 +921,8 @@ static void advanceSongBlock(int frames) {
     }
 
     if (audioEngine.numIngestKeys > 0) {
-        if (audioEngine.numWorkers > 0 && needParallel && audioEngine.numIngestKeys >= 4) {
+        /* many new notes, or so many sounding ones that going through their slots alone takes a large part of the block */
+        if (audioEngine.numWorkers > 0 && (needParallel || sounding >= INGEST_PAR_VOICES) && audioEngine.numIngestKeys >= 4) {
             publishWork(WORK_INGEST, audioEngine.numIngestKeys, audioEngine.numWorkers);
             uint64_t ticket;
             int numDone = runParallelIngest(claimWork(&ticket));

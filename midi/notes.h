@@ -396,10 +396,27 @@ static void keyDecodeBlock(const KeyTrack *key, uint32_t block, Note *out) {
     NoteDecoder dec;
     noteDecoderInit(&dec, &key->stream, key->blocks[block].offset, key->blocks[block].tick);
     int segIdx = tempoSegmentForTick(key->segments, key->numSegments, key->blocks[block].tick);
+    /* dense songs stack many notes on one tick: those share the start, and mostly the duration */
+    uint32_t tick = 0, duration = 0, durationMs = 0;
+    float startSec = 0.f;
     for (uint32_t i = 0; i < count; i++) {
         noteDecode(&dec);
-        out[i] = noteFromTicks(key->segments, key->numSegments, &segIdx,
-                               dec.codec.tick, dec.codec.duration, dec.codec.attr);
+        if (i == 0 || dec.codec.tick != tick || dec.codec.duration != duration) {
+            tick = dec.codec.tick;
+            duration = dec.codec.duration;
+            Note note = noteFromTicks(key->segments, key->numSegments, &segIdx, tick, duration, 0);
+            startSec = note.startSec;
+            durationMs = note.meta;
+        }
+        out[i] = (Note){ .startSec = startSec, .meta = dec.codec.attr | durationMs };
+        if (dec.codec.repeats && dec.codec.dt == 0) { /* the same note many times */
+            uint32_t run = dec.codec.repeats < count - i - 1 ? dec.codec.repeats : count - i - 1;
+            for (uint32_t k = 1; k <= run; k++) {
+                out[i + k] = out[i];
+            }
+            dec.codec.repeats -= run;
+            i += run;
+        }
     }
 }
 

@@ -4,6 +4,10 @@
 
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <SDL.h>
 #include "../midi/song.h"
 #include "../midi/events.h"
@@ -60,22 +64,19 @@ _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0,
 #define GMAX 16.f /* max gain a merged stack may add (+24 dB) */
 #define GMAX2 (GMAX * GMAX)
 
-#ifndef EXACT
-#define EXACT 1 /* 1: start each voice at its exact sub-sample time until full/dense */
+#define APLUS_RELEASE_DB_THRESH -60.0 /* released voices end at this gain ... */
+#ifndef RELEASE_DB_DENSE
+#define RELEASE_DB_DENSE -45.0f /* ... or up to here in dense, loud passages, see updateDensePrecision */
 #endif
-#ifndef XV
-#define XV 0 /* extra fading voices per key beyond Voices/key * R */
+#define DENSE_FROM 1000.f /* sounding voices from which on precision is traded for speed; below, nothing is */
+#define DENSE_FULL 8000.f /* and where the release floor may rise all the way */
+#define DENSE_FILTER_CENTS 10.f /* filter precision in dense passages: 1/10 semitone */
+#ifndef RELEASE_MASK
+#define RELEASE_MASK 0.25f
 #endif
-#ifndef STEAL
-#define STEAL 1 /* 1: min-heap by remaining perceptual energy, 0: fading then oldest */
-#endif
-
-#define APLUS_RELEASE_DB_THRESH -60.0
 #define FADE_MIN 48
-#define FADE_MAX 480
 #define TAIL_MAX 192       /* max in-place replacement crossfade tail (4 ms @ 48 kHz) */
 #define TAIL_MIN_RENDER 12 /* below this gap, skip separate old-tail render */
-#define MERGE_MS 12
 #define KMIN 4             /* notes closer than 4 samples (>12 kHz) are summed */
 #define KMAX (BLOCK / KMIN)
 #define XMAX (BLOCK / KMIN)
@@ -95,6 +96,9 @@ _Static_assert(BLOCK % GRAIN == 0 && RINGF % BLOCK == 0,
 #define VOICES_PER_HELPER 32 /* no more workers are woken than there is work for */
 #define SPLIT_KEYS_BELOW 16  /* with fewer sounding keys, long ones are shared between threads (without per-key DSP) */
 #define MAXWORKITEMS 4096
+#define VOICE_DEAD 0xFFFFFFFFu /* never used as a slot tag */
+#define BANK_KEY_VOICES 24 /* dense passages: voices of keys with at least this many share filters */
+#define INGEST_PAR_VOICES 8192 /* above this many sounding voices the per-key note bookkeeping is shared out even without new notes */
 
 static inline float velocityCurve(int velocity) {
     float norm = (float)velocity / 127.f;
@@ -182,7 +186,6 @@ typedef struct {
     int isReleasing;
     int levelBlock;
     long long startClock;
-    int mergeWindow;
     int kickBlock;
     int kickFirst;
     int kickCount;
@@ -212,7 +215,6 @@ typedef struct {
 
 typedef struct {
     VoiceSlot slots[MAXL];
-    int head;
     int count;
     uint16_t heap[MAXL];
     uint16_t heapPos[MAXL];
@@ -222,24 +224,34 @@ typedef struct {
     long long lastStartClock;
 } KeyVoiceRing;
 
-typedef struct {
+typedef struct { /* 64 bytes; the first ones are what every block reads */
     int startOffset;
     int stopOffset;
-    int fresh;
-    int kickFirst;
-    int kickCount;
+    int16_t kickCount;
+    int16_t retrigHead;
+    uint8_t fresh;
+    int16_t kickFirst;
+    int16_t retrigTail;
+    int quickFade;
     float scale;
     float baseGainDB;
     float basePan;
     float baseFilterCutoff;
     float baseFilterQInv;
     double basePitchTC;
-    int quickFade;
-    int retrigHead;
-    int retrigTail;
-    uint8_t baseLpActive;
     long long lastStartClock;
 } VoiceTiming;
+typedef char voice_timing_size_check[sizeof(VoiceTiming) == 64 ? 1 : -1];
+
+typedef struct { /* see audio_loops.h */
+    int16_t group;     /* the loop group of the key it is merged into, or -1 */
+    int16_t group2;    /* a second one if its filter cutoff lies between them, or -1 */
+    float endSec;      /* when its note ends, as far as known */
+    float weight;      /* its volume in the group's mix */
+    float weight2;
+    uint32_t mergedAt; /* LoopGroup.elapsed at that time */
+    uint32_t retryAt;  /* renderSerial from which on to try merging it */
+} VoiceLoop;
 
 enum AudioCommandType {
     AUDIO_CMD_SEEK,
@@ -316,10 +328,16 @@ static struct {
     int *activeVoiceBuf;
     int freeVoiceTop[128];
     int activeVoiceCount[128];
+    uint8_t keyReclaimed[128]; /* finished voices of the key were already returned this block (during the note pass) */
     KeyVoiceRing keyRings[128];
     VoiceSlot liveSlots[128];
     int liveKeyOn[128];
     VoiceTiming *voiceTiming;
+    VoiceLoop *voiceLoop;
+    int splitKeys;         /* this block shares single keys between threads */
+    uint32_t renderSerial; /* counts rendered blocks */
+    uint32_t *voiceOwner; /* per voice: playIndex (= tag of the owning slot) while it plays, VOICE_DEAD once it has stopped.
+                             Kept so that the note pass can tell which voices are alive without loading every voice. */
 
     /* Per-block event queues */
     NoteKick kicks[128][KMAX];
@@ -340,14 +358,6 @@ static struct {
     float keySpreadLP[128];
     float transEnv[128];
     float transLP[128];
-
-    /* Effective quality settings (fixed full quality, set in poolSetup) */
-    int effLayers;
-    int effMaxRegions;
-    int effTailMax;
-    int effCoalesceWidth;
-    int effRetrigMin;
-    int effKeyDsp;
 
     /* Adaptive ring buffer target */
     int playBlocks;
@@ -436,6 +446,9 @@ static struct {
     float tailR[MAXWORK + 1][TAIL_MAX];
     int tailLen[MAXWORK + 1];
 
+    int dense;      /* this block trades precision for speed, see DENSE_FROM */
+    float mixLevel; /* loudness of the voices: RMS, drops at once and rises slowly */
+
     /* HUD statistics */
     atomic_int statActiveVoices;
     atomic_int statCpuLoadPct;
@@ -445,16 +458,29 @@ static struct {
     .limGain       = 1.0f,
     .layers        = 4,
     .regionsPerSlot = 1,
-    .effLayers     = 4,
-    .effMaxRegions = 1,
-    .effTailMax    = TAIL_MAX,
-    .effRetrigMin  = RMIN,
-    .effKeyDsp     = 1,
     .playTarget    = 2048
 };
 
 /* ---------- sharing work between the audio thread and its workers ---------- */
 #define WORK_INGEST (1ull << 63)
+
+/* 128-byte aligned memory (two cache lines, the pair the hardware prefetcher fetches together); NULL when out of memory. */
+static void *alignedAlloc(size_t size) {
+#ifdef _WIN32
+    return _aligned_malloc(size, 128);
+#else
+    void *p = NULL;
+    return posix_memalign(&p, 128, size) ? NULL : p;
+#endif
+}
+
+static void alignedFree(void *p) {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
 
 /* Takes the next item of the current job; -1 if there is none left. */
 static inline int claimWork(uint64_t *ticketOut) {

@@ -4,10 +4,28 @@
 
 #include "audio_config.h"
 #include "audio_midi.h"
+#include "audio_loops.h"
+
+static struct tsf_bank keyBanks[128]; /* filters shared by the voices of a key in dense passages */
 
 static inline int slotVoiceValid(const VoiceSlot *slot, int idx) {
-    const struct tsf_voice *voice = &audioEngine.soundFont->voices[slot->voiceIndices[idx]];
-    return voice->playingPreset != -1 && voice->playIndex == slot->tag;
+    return audioEngine.voiceOwner[slot->voiceIndices[idx]] == slot->tag;
+}
+
+/* Index of a slot's voice in order to change it, or -1 if the voice is gone. Slots change their voices only through this: a merged voice has to leave
+ * its group first. */
+static inline int slotVoiceForChange(const VoiceSlot *slot, int idx) {
+    if (!slotVoiceValid(slot, idx)) {
+        return -1;
+    }
+    loopLeave(slot->voiceIndices[idx]);
+    return slot->voiceIndices[idx];
+}
+
+/* After anything that may have started or stopped the voice. */
+static inline void syncVoiceOwner(int voiceIdx) {
+    const struct tsf_voice *voice = &audioEngine.soundFont->voices[voiceIdx];
+    audioEngine.voiceOwner[voiceIdx] = voice->playingPreset != -1 ? voice->playIndex : VOICE_DEAD;
 }
 
 static int slotIsAlive(const VoiceSlot *slot) {
@@ -25,8 +43,9 @@ static void slotReleaseAt(VoiceSlot *slot, int blockOffset) {
     }
     slot->isReleasing = 1;
     for (int i = 0; i < slot->numVoices; i++) {
-        if (slotVoiceValid(slot, i)) {
-            audioEngine.voiceTiming[slot->voiceIndices[i]].stopOffset = blockOffset;
+        int vi = slotVoiceForChange(slot, i);
+        if (vi >= 0) {
+            audioEngine.voiceTiming[vi].stopOffset = blockOffset;
         }
     }
 }
@@ -34,10 +53,11 @@ static void slotReleaseAt(VoiceSlot *slot, int blockOffset) {
 static void slotQuickFadeAt(VoiceSlot *slot, int blockOffset, int fadeSamples) {
     slot->isReleasing = 1;
     for (int i = 0; i < slot->numVoices; i++) {
-        if (!slotVoiceValid(slot, i)) {
+        int vi = slotVoiceForChange(slot, i);
+        if (vi < 0) {
             continue;
         }
-        VoiceTiming *vt = &audioEngine.voiceTiming[slot->voiceIndices[i]];
+        VoiceTiming *vt = &audioEngine.voiceTiming[vi];
         if (vt->stopOffset < 0 || blockOffset < vt->stopOffset) {
             vt->stopOffset = blockOffset;
             vt->quickFade = fadeSamples;
@@ -51,27 +71,26 @@ static void slotQuickFadeAt(VoiceSlot *slot, int blockOffset, int fadeSamples) {
 static void slotQuickFadeNow(VoiceSlot *slot) {
     slot->isReleasing = 1;
     for (int i = 0; i < slot->numVoices; i++) {
-        if (!slotVoiceValid(slot, i)) {
+        int vi = slotVoiceForChange(slot, i);
+        if (vi < 0) {
             continue;
         }
-        int vi = slot->voiceIndices[i];
-        struct tsf_voice *voice = &audioEngine.soundFont->voices[vi];
         if (audioEngine.voiceTiming[vi].fresh) {
-            tsf_voice_kill(voice);
+            killVoice(vi);
         } else {
-            tsf_voice_endquick(audioEngine.soundFont, voice);
+            tsf_voice_endquick(audioEngine.soundFont, &audioEngine.soundFont->voices[vi]);
         }
     }
 }
 
 static void reclaimKeyVoices(int key) {
-    struct tsf_voice *base = audioEngine.soundFont->voices + (size_t)key * audioEngine.voicesPerKey;
+    const uint32_t *base = audioEngine.voiceOwner + (size_t)key * audioEngine.voicesPerKey;
     int *active = audioEngine.activeVoiceList[key];
     int count = audioEngine.activeVoiceCount[key];
     int kept = 0;
     for (int i = 0; i < count; i++) {
         int localIdx = active[i];
-        if (base[localIdx].playingPreset != -1) {
+        if (base[localIdx] != VOICE_DEAD) {
             active[kept++] = localIdx;
         } else {
             audioEngine.freeVoiceStack[key][audioEngine.freeVoiceTop[key]++] = localIdx;
@@ -98,9 +117,8 @@ static void voiceInitFromRegion(struct tsf_voice *voice, int key, int channelIdx
     voice->playIndex = tag;
     voice->heldSustain = 0;
     voice->fxPos = 0;
-    voice->lpFres = -1e30f;
-    voice->noteGainDB = baseGainDB + ch->gainDB;
-    voice->noteGain = (ch->gain > 1e-6f) ? tsf_decibelsToGain(voice->noteGainDB) : 0.f;
+    voice->lpFres = TSF_NOT_SOUNDED;
+    applyChannelGainToVoice(voice, baseGainDB, ch);
 
     double note = key + rg->transpose + rg->tune / 100.0;
     double adjustedPitch = rg->pitch_keycenter + (note - rg->pitch_keycenter) * (rg->pitch_keytrack / 100.0);
@@ -128,7 +146,6 @@ static void voiceInitFromRegion(struct tsf_voice *voice, int key, int channelIdx
         vtOut->basePitchTC = basePitchTC;
         vtOut->baseFilterCutoff = info->baseFilterCutoff;
         vtOut->baseFilterQInv = info->baseFilterQInv;
-        vtOut->baseLpActive = (uint8_t)(info->lowpass.active ? 1 : 0);
         if (ch->panOffset != 0.f) {
             applyChannelPanToVoice(voice, vtOut, ch);
         } else {
@@ -136,12 +153,13 @@ static void voiceInitFromRegion(struct tsf_voice *voice, int key, int channelIdx
             voice->panFactorRight = info->panRight;
         }
         if (ch->cutoff != 64 || ch->resonance != 64) {
-            applyChannelFilterToVoice(voice, vtOut, ch);
+            applyChannelFilterToVoice(voice, vtOut, ch, 1);
         }
     } else {
         voice->panFactorLeft = info->panLeft;
         voice->panFactorRight = info->panRight;
     }
+    syncVoiceOwner((int)(voice - sf->voices));
 }
 
 static int startVoiceSlotOnChannel(int key, int channelIdx, int velocity, float gain,
@@ -153,6 +171,9 @@ static int startVoiceSlotOnChannel(int key, int channelIdx, int velocity, float 
     slot->sustainHeld = 0;
     slot->sostenutoHeld = 0;
     slot->tag = ++audioEngine.keyTag[key];
+    if (slot->tag == VOICE_DEAD) {
+        slot->tag = ++audioEngine.keyTag[key];
+    }
     slot->levelBlock = -1;
 
     if (!sf || !audioEngine.presets || audioEngine.numPresets < 1 || !audioEngine.voicesPerKey) {
@@ -172,11 +193,7 @@ static int startVoiceSlotOnChannel(int key, int channelIdx, int velocity, float 
     const KeyRegionList *kr = &audioEngine.presets[presetIdx].keyRegions[key];
     struct tsf_voice *base = sf->voices + (size_t)key * audioEngine.voicesPerKey;
     float fv = velocityCurve(velocity);
-    int maxR = (audioEngine.effMaxRegions > 0 && audioEngine.effMaxRegions < audioEngine.regionsPerSlot)
-                   ? audioEngine.effMaxRegions
-                   : audioEngine.regionsPerSlot;
-
-    for (int i = 0; i < kr->count && slot->numVoices < maxR; i++) {
+    for (int i = 0; i < kr->count && slot->numVoices < audioEngine.regionsPerSlot; i++) {
         const RegionInfo *info = kr->regions[i];
         const struct tsf_region *rg = info->region;
         if (velocity < rg->lovel || velocity > rg->hivel) {
@@ -203,6 +220,7 @@ static int startVoiceSlotOnChannel(int key, int channelIdx, int velocity, float 
             .lastStartClock = audioEngine.sampleClock + delaySamples
         };
         voiceInitFromRegion(voice, key, slot->channel, velocity, gain, advanceSamples, slot->tag, info, vt);
+        audioEngine.voiceLoop[voiceIdx] = (VoiceLoop){ .group = -1, .group2 = -1, .endSec = slot->endSec, .retryAt = audioEngine.renderSerial };
         slot->voiceIndices[slot->numVoices++] = voiceIdx;
     }
     return slot->numVoices;
@@ -225,14 +243,14 @@ static void buildRemainEnergyForRegion(PresetCache *cache, int regIdx, const str
     }
     for (unsigned c = 0; c < numChunks - 1; c++) {
         double sum = 0.0;
-        const float *samples = audioEngine.soundFont->fontSamples + rg->offset + (size_t)c * REMAIN_CHUNK_SAMPLES;
+        const short *samples = audioEngine.soundFont->fontSamples + rg->offset + (size_t)c * REMAIN_CHUNK_SAMPLES;
         unsigned count = (len - c * REMAIN_CHUNK_SAMPLES < REMAIN_CHUNK_SAMPLES)
                              ? (len - c * REMAIN_CHUNK_SAMPLES)
                              : REMAIN_CHUNK_SAMPLES;
         for (unsigned i = 0; i < count; i++) {
             sum += (double)samples[i] * samples[i];
         }
-        energy[c] = (float)sum;
+        energy[c] = (float)(sum * TSF_SAMPLE_SCALE * TSF_SAMPLE_SCALE);
     }
     for (int c = (int)numChunks - 2; c >= 0; c--) {
         energy[c] += energy[c + 1];
@@ -352,6 +370,8 @@ static int buildPresetCache(tsf *sf, int layers) {
                 ri->lowpass.QInv = ri->baseFilterQInv;
                 ri->lowpass.z1 = ri->lowpass.z2 = 0.f;
                 ri->lowpass.active = (fc < 0.499f);
+                ri->lowpass.isControlled = 0;
+                ri->lowpass.controlCents = 0;
                 if (ri->lowpass.active) {
                     tsf_voice_lowpass_setup(&ri->lowpass, fc);
                 } else {
@@ -425,7 +445,7 @@ static int buildPresetCache(tsf *sf, int layers) {
 static void setupVoicePool(void) {
     for (int i = 0; i < 128; i++) {
         KeyVoiceRing *kr = &audioEngine.keyRings[i];
-        kr->count = kr->head = kr->heapLen = 0;
+        kr->count = kr->heapLen = 0;
         kr->heapBlock = -1;
         kr->lastSlotIndex = -1;
         kr->lastStartClock = 0;
@@ -450,26 +470,29 @@ static void setupVoicePool(void) {
     audioEngine.layers = layers;
 
     audioEngine.regionsPerSlot = buildPresetCache(sf, layers);
-    audioEngine.effLayers = layers;
-    audioEngine.effMaxRegions = audioEngine.regionsPerSlot;
-    audioEngine.effTailMax = TAIL_MAX;
-    audioEngine.effCoalesceWidth = 0;
-    audioEngine.effRetrigMin = RMIN;
-    audioEngine.effKeyDsp = 1;
 
     int V = audioEngine.voicesPerKeyOverride
                 ? audioEngine.voicesPerKeyOverride
-                : (layers + (EXACT ? XV : 0)) * audioEngine.regionsPerSlot;
+                : layers * audioEngine.regionsPerSlot;
     size_t totalVoices = 128 * (size_t)V;
-    struct tsf_voice *grown = realloc(sf->voices, totalVoices * sizeof *grown);
-    if (grown) {
-        sf->voices = grown;
+    /* Aligned, so that the part of a voice read every block stays in two cache lines and its timing in one. */
+    alignedFree(sf->voices);
+    alignedFree(audioEngine.voiceTiming);
+    sf->voices = alignedAlloc(totalVoices * sizeof *sf->voices);
+    audioEngine.voiceTiming = alignedAlloc(totalVoices * sizeof *audioEngine.voiceTiming);
+    if (audioEngine.voiceTiming) {
+        memset(audioEngine.voiceTiming, 0, totalVoices * sizeof *audioEngine.voiceTiming);
     }
-    free(audioEngine.voiceTiming);
-    audioEngine.voiceTiming = calloc(totalVoices, sizeof *audioEngine.voiceTiming);
+    free(audioEngine.voiceLoop);
+    audioEngine.voiceLoop = malloc(totalVoices * sizeof *audioEngine.voiceLoop);
+    free(audioEngine.voiceOwner);
+    audioEngine.voiceOwner = malloc(totalVoices * sizeof *audioEngine.voiceOwner);
+    free(audioEngine.freeVoiceBuf);
     audioEngine.freeVoiceBuf = malloc(totalVoices * sizeof *audioEngine.freeVoiceBuf);
+    free(audioEngine.activeVoiceBuf);
     audioEngine.activeVoiceBuf = malloc(totalVoices * sizeof *audioEngine.activeVoiceBuf);
-    if (!grown || !audioEngine.voiceTiming || !audioEngine.freeVoiceBuf || !audioEngine.activeVoiceBuf) {
+    loopFreeAll();
+    if (!sf->voices || !audioEngine.voiceTiming || !audioEngine.voiceOwner || !audioEngine.voiceLoop || !audioEngine.freeVoiceBuf || !audioEngine.activeVoiceBuf) {
         sf->voiceNum = 0;
         return;
     }
@@ -478,7 +501,9 @@ static void setupVoicePool(void) {
     sf->maxVoiceNum = 0;
     audioEngine.voicesPerKey = V;
     for (size_t i = 0; i < totalVoices; i++) {
-        grown[i].playingPreset = -1;
+        sf->voices[i].playingPreset = -1;
+        audioEngine.voiceOwner[i] = VOICE_DEAD;
+        audioEngine.voiceLoop[i].group = audioEngine.voiceLoop[i].group2 = -1;
         audioEngine.voiceTiming[i].retrigHead = -1;
         audioEngine.voiceTiming[i].retrigTail = -1;
     }
@@ -494,6 +519,7 @@ static void setupVoicePool(void) {
         }
         audioEngine.freeVoiceTop[k] = V;
         audioEngine.activeVoiceCount[k] = 0;
+        keyBanks[k].count = 0;
     }
 
     for (int ch = 0; ch < 16; ch++) {

@@ -360,6 +360,19 @@ static void applyMidiEventsUpTo(double limitSec) {
     }
 }
 
+static inline void mixMonoPanned(const float *mono, float *outL, float *outR, int frames, float panL, float panR) {
+    for (int i = 0; i < frames; i++) {
+        float m = mono[i];
+        outL[i] += m * panL;
+        outR[i] += m * panR;
+    }
+}
+
+static void applyChannelGainToVoice(struct tsf_voice *voice, float baseGainDB, const ChannelState *ch) {
+    voice->noteGainDB = baseGainDB + ch->gainDB;
+    voice->noteGain = (ch->gain > 1e-6f) ? tsf_decibelsToGain(voice->noteGainDB) : 0.f;
+}
+
 static void applyChannelPanToVoice(struct tsf_voice *voice, const VoiceTiming *vt, const ChannelState *ch) {
     float newPan = vt->basePan + ch->panOffset;
     if (newPan <= -0.5f) {
@@ -374,20 +387,40 @@ static void applyChannelPanToVoice(struct tsf_voice *voice, const VoiceTiming *v
     }
 }
 
-static void applyChannelFilterToVoice(struct tsf_voice *voice, const VoiceTiming *vt, const ChannelState *ch) {
-    float fcCents = vt->baseFilterCutoff + ((float)ch->cutoff - 64.f) * 80.f;
-    float fc = (fcCents <= 13500.f) ? (tsf_cents2Hertz(fcCents) / audioEngine.soundFont->outSampleRate) : 1.0f;
+/* Everything a channel may change while a voice stays merged with others (see audio_loops.h), so not the filter. */
+static void applyChannelChangesToVoice(struct tsf_voice *voice, const VoiceTiming *vt, const ChannelState *ch) {
+    if (ch->dirtyGain) {
+        applyChannelGainToVoice(voice, vt->baseGainDB, ch);
+    }
+    if (ch->dirtyPan) {
+        applyChannelPanToVoice(voice, vt, ch);
+    }
+    if (ch->dirtyPitch) {
+        voice->pitchInputTimecents = vt->basePitchTC + ch->pitchSemis * 100.0;
+        voice->pitchRatio = tsf_timecents2Secsd(voice->pitchInputTimecents) * voice->pitchOutputFactor;
+    }
+}
+
+/* isNew: the voice has not sounded yet. */
+static void applyChannelFilterToVoice(struct tsf_voice *voice, const VoiceTiming *vt, const ChannelState *ch, int isNew) {
+    if (ch->cutoff == 64 && ch->resonance == 64 && !voice->lowpass.isControlled) {
+        return;
+    }
+    const tsf *sf = audioEngine.soundFont;
+    struct tsf_voice_lowpass old = voice->lowpass;
     float qMul = (ch->resonance != 64) ? TSF_POWF(2.f, (64.f - (float)ch->resonance) / 64.f) : 1.f;
-    float z1 = voice->lowpass.z1;
-    float z2 = voice->lowpass.z2;
     voice->lowpass.QInv = vt->baseFilterQInv * qMul;
-    voice->lowpass.active = (fc < 0.499f);
-    if (voice->lowpass.active) {
-        tsf_voice_lowpass_setup(&voice->lowpass, fc);
-        voice->lowpass.z1 = z1;
-        voice->lowpass.z2 = z2;
-    } else {
+    voice->lowpass.isControlled = 1;
+    voice->lowpass.controlCents = (short)(((int)ch->cutoff - 64) * 80);
+
+    float fcCents = tsf_voice_cutoff_cents(voice);
+    tsf_voice_lowpass_cutoff(&voice->lowpass, fcCents, sf->outSampleRate);
+    if (!voice->lowpass.active) {
         voice->lowpass.a0 = voice->lowpass.a1 = voice->lowpass.b1 = voice->lowpass.b2 = 0.f;
+    }
+    if (!isNew) {
+        tsf_voice_lowpass_adapt(&voice->lowpass, &old, tsf_voice_current_sample(sf, voice));
+        voice->lpFres = fcCents;
     }
 }
 

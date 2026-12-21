@@ -121,6 +121,8 @@ static void executeAudioCommand(const AudioCommand *cmd) {
         tsf *oldSf = audioEngine.soundFont;
         audioEngine.soundFont = cmd->ptr;
         if (oldSf) {
+            alignedFree(oldSf->voices); /* from setupVoicePool, so not for tsf_close */
+            oldSf->voices = NULL;
             tsf_close(oldSf);
         }
         setupVoicePool();
