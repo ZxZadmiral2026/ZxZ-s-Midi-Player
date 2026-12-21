@@ -21,6 +21,7 @@
 #include "audio_config.h"
 #include "audio_midi.h"
 #include "audio_pool.h"
+#include "stamp.h"
 #include "audio_steal.h"
 #include "audio_render.h"
 
@@ -58,6 +59,7 @@ static void seekAudioTo(double targetSec) {
         targetSec = -1.0;
     }
     audioEngine.pos = targetSec;
+    stampStop();
 
     resetAllChannels();
     audioEngine.hasNextMidiEvent = 0;
@@ -113,11 +115,13 @@ static void executeAudioCommand(const AudioCommand *cmd) {
         break;
     case AUDIO_CMD_SONG:
         audioEngine.song = cmd->ptr;
+        stampReset();
         seekAudioTo(-1.0);
         audioEngine.playing = (cmd->argA && cmd->ptr);
         atomic_store(&audioEngine.playingPublished, audioEngine.playing);
         break;
     case AUDIO_CMD_SF: {
+        stampReset();
         tsf *oldSf = audioEngine.soundFont;
         audioEngine.soundFont = cmd->ptr;
         if (oldSf) {
@@ -129,6 +133,7 @@ static void executeAudioCommand(const AudioCommand *cmd) {
         break;
     }
     case AUDIO_CMD_POOL:
+        stampReset();
         audioEngine.layers = cmd->argA;
         setupVoicePool();
         break;
@@ -320,8 +325,8 @@ static int audioEngineThread(void *arg) {
 
         unsigned ringIdx = wr & (RINGF - 1);
         int blockSize = (audioEngine.playing && audioEngine.song) ? BLOCK : GRAIN;
-        if (blockSize > (int)(RINGF - ringIdx)) {
-            blockSize = (int)(RINGF - ringIdx);
+        if (blockSize == BLOCK && ringIdx % BLOCK) {
+            blockSize = BLOCK - (int)(ringIdx % BLOCK); /* after an idle phase: back to whole blocks, which stamps need */
         }
 
         if (fill + (unsigned)blockSize <= RINGF && fill < target) {
@@ -385,6 +390,7 @@ static void audioInitCore(int numWorkers) {
         audioEngine.numWorkers++;
     }
 
+    stampInit();
     for (unsigned i = 0; i < NSTAMP; i++) {
         audioEngine.stamps[i].pos = -1.0;
     }

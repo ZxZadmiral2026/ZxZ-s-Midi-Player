@@ -532,6 +532,13 @@ static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR)
             if (item->end == 0) {
                 keyBanks[key].count = 0;
                 loopClearKey(key);
+                stampRenderKey(workerId, key);
+                continue;
+            }
+        }
+        if (item->begin == 0) {
+            stampRenderKey(workerId, key);
+            if (item->end == 0) {
                 continue;
             }
         }
@@ -661,6 +668,8 @@ static int audioWorkerThread(void *arg) {
         int numDone;
         if (ticket & WORK_INGEST) {
             numDone = runParallelIngest(workIdx);
+        } else if (ticket & WORK_STAMP) {
+            numDone = stampOutputJobs(workerId, workIdx);
         } else {
             memset(audioEngine.accL[workerId], 0, (size_t)audioEngine.renderFrames * sizeof(float));
             memset(audioEngine.accR[workerId], 0, (size_t)audioEngine.renderFrames * sizeof(float));
@@ -747,6 +756,8 @@ static void renderAllVoices(float *outStereo, int frames) {
             activeKeys++;
         }
     }
+    int stamped = stampSounding();
+    totalVoices += stamped;
 
     int splitKeys = (audioEngine.numWorkers > 0 && !notesPending && activeKeys < SPLIT_KEYS_BELOW);
     audioEngine.splitKeys = splitKeys;
@@ -754,14 +765,15 @@ static void renderAllVoices(float *outStereo, int frames) {
         int count = audioEngine.activeVoiceCount[key];
         int advance = audioEngine.keyNotesPending[key];
         audioEngine.keyNotesPending[key] = 0;
-        if (count == 0 && !advance) {
+        int stampWeight = stampKeyWeight(key);
+        if (count == 0 && !advance && !stampWeight && !stamps.keys[key].numNotes) {
             continue;
         }
         if (splitKeys) {
             loopTendKey(key); /* otherwise done by the thread that renders the key */
         }
         if (!splitKeys || count <= VCHUNK) {
-            audioEngine.workItems[audioEngine.numWorkItems++] = (RenderWorkItem){ .key = key, .begin = 0, .end = count, .advance = advance, .singleOwner = 1 };
+            audioEngine.workItems[audioEngine.numWorkItems++] = (RenderWorkItem){ .key = key, .begin = 0, .end = count, .advance = advance, .weight = count + stampWeight, .singleOwner = 1 };
             continue;
         }
         int maxWork = MAXWORKITEMS - 1 - (127 - key);
@@ -770,7 +782,7 @@ static void renderAllVoices(float *outStereo, int frames) {
             if (e > count || audioEngine.numWorkItems >= maxWork) {
                 e = count;
             }
-            audioEngine.workItems[audioEngine.numWorkItems++] = (RenderWorkItem){ .key = key, .begin = b, .end = e };
+            audioEngine.workItems[audioEngine.numWorkItems++] = (RenderWorkItem){ .key = key, .begin = b, .end = e, .weight = e - b };
             if (e == count) {
                 break;
             }
@@ -781,13 +793,14 @@ static void renderAllVoices(float *outStereo, int frames) {
     for (int i = 1; i < audioEngine.numWorkItems && !splitKeys; i++) {
         RenderWorkItem item = audioEngine.workItems[i];
         int j = i;
-        for (; j > 0 && audioEngine.workItems[j - 1].end - audioEngine.workItems[j - 1].begin < item.end - item.begin; j--) {
+        for (; j > 0 && audioEngine.workItems[j - 1].weight < item.weight; j--) {
             audioEngine.workItems[j] = audioEngine.workItems[j - 1];
         }
         audioEngine.workItems[j] = item;
     }
 
-    atomic_store(&audioEngine.statActiveVoices, totalVoices);
+    atomic_store(&audioEngine.statActiveVoices, totalVoices - stamped);
+    atomic_store(&audioEngine.statStampedNotes, stamped);
     updateDensePrecision(totalVoices);
     memset(audioEngine.accL[0], 0, (size_t)frames * sizeof(float));
     memset(audioEngine.accR[0], 0, (size_t)frames * sizeof(float));
@@ -814,6 +827,7 @@ static void renderAllVoices(float *outStereo, int frames) {
         }
     }
 
+    stampFinishBlock(audioEngine.accL[0], audioEngine.accR[0], frames);
     const float *outL = audioEngine.accL[0];
     const float *outR = audioEngine.accR[0];
     float energy = 0.f;
@@ -964,6 +978,9 @@ static void renderAudioBlock(float *outStereo, int frames) {
     }
 #endif
 
+    if (!audioEngine.playing || !audioEngine.song || frames != STAMP_N) {
+        stampStop();
+    }
     if (audioEngine.playing && audioEngine.song) {
         advanceSongBlock(frames);
     } else {

@@ -110,6 +110,7 @@ typedef struct {
     int begin;
     int end;
     int advance;     /* handle the key's notes of this block first; begin and end are set after that */
+    int weight;      /* voices, or as much other work */
     int singleOwner; /* 1 when this worker owns the entire key (enables lock-free per-key DSP) */
 } RenderWorkItem;
 
@@ -454,6 +455,7 @@ static struct {
 
     /* HUD statistics */
     atomic_int statActiveVoices;
+    atomic_int statStampedNotes; /* sounding without a voice, see stamp.h */
     atomic_int statCpuLoadPct;
 } audioEngine = {
     .heardPosQ14   = -16384,
@@ -466,6 +468,8 @@ static struct {
 
 /* ---------- sharing work between the audio thread and its workers ---------- */
 #define WORK_INGEST (1ull << 63)
+#define WORK_STAMP (1ull << 62)
+#define WORK_MODES (WORK_INGEST | WORK_STAMP)
 
 /* 128-byte aligned memory (two cache lines, the pair the hardware prefetcher fetches together); NULL when out of memory. */
 static void *alignedAlloc(size_t size) {
@@ -490,13 +494,13 @@ static inline int claimWork(uint64_t *ticketOut) {
     uint64_t ticket = atomic_fetch_add(&audioEngine.workTicket, 1);
     uint32_t idx = (uint32_t)ticket;
     *ticketOut = ticket;
-    return idx < ((ticket & ~WORK_INGEST) >> 32) ? (int)idx : -1;
+    return idx < ((ticket & ~WORK_MODES) >> 32) ? (int)idx : -1;
 }
 
 /* Reports finished items. True for the one thread that completes the job (so never for one that did nothing). Only call it when claimWork has run dry: until all claimed items
  * are reported no new job can start. */
 static inline int reportWork(uint64_t ticket, int numDone) {
-    int total = (int)((ticket & ~WORK_INGEST) >> 32);
+    int total = (int)((ticket & ~WORK_MODES) >> 32);
     return numDone > 0 && atomic_fetch_add(&audioEngine.workItemsDone, numDone) + numDone == total;
 }
 

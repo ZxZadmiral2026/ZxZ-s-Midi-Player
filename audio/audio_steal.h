@@ -476,6 +476,10 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
         return 0;
     }
 
+    if (stampTakeNote(key, channelIdx, velAmp * gain * audioEngine.channels[channelIdx].gain, endSec, delaySamples, advanceSamples, match, need)) {
+        return need;
+    }
+
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
     if (audioEngine.freeVoiceTop[key] < need) {
         reclaimKeyVoices(key);
@@ -922,8 +926,8 @@ static void advanceSongBlock(int frames) {
     audioEngine.numIngestKeys = 0;
     int needParallel = 0, sounding = 0, soundingKeys = 0;
     for (int key = 0; key < 128; key++) {
-        sounding += audioEngine.activeVoiceCount[key];
-        soundingKeys += audioEngine.activeVoiceCount[key] > 0;
+        sounding += audioEngine.activeVoiceCount[key] + stamps.keys[key].sounding;
+        soundingKeys += audioEngine.activeVoiceCount[key] > 0 || stamps.keys[key].live;
         const KeyTrack *kt = &audioEngine.song->keys[key];
         uint32_t nextIdx = audioEngine.nextNoteIndex[key];
         int hasEvents = (nextIdx < kt->len && noteCursorAt(&audioNoteCursors[key], kt, nextIdx)->startSec < audioEngine.blockEventLimit);
@@ -940,6 +944,9 @@ static void advanceSongBlock(int frames) {
         }
     }
 
+    if (audioEngine.soundFont && audioEngine.voicesPerKey) {
+        stampBeginBlock(frames, sounding);
+    }
     if (audioEngine.soundFont && audioEngine.voicesPerKey && sounding >= INGEST_PAR_VOICES && soundingKeys >= SPLIT_KEYS_BELOW) {
         for (int i = 0; i < audioEngine.numIngestKeys; i++) {
             audioEngine.keyNotesPending[audioEngine.ingestKeys[i]] = 1;

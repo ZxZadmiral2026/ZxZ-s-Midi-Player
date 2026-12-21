@@ -28,6 +28,7 @@ typedef enum {
     NOTICE_NONE,
     NOTICE_SILENT_NOTES,
     NOTICE_DIM,
+    NOTICE_STAMPS,
     NOTICE_DRUMS,
     NOTICE_COLOR
 } Notice;
@@ -342,6 +343,10 @@ static void handleKeyEvent(AppState *app, const SDL_KeyboardEvent *ev) {
             audioReseek();
             showNotice(app, NOTICE_SILENT_NOTES);
         }
+        break;
+    case SDLK_k:
+        stampsEnabled = !stampsEnabled;
+        showNotice(app, NOTICE_STAMPS);
         break;
     case SDLK_l:
         voicesBoxBegin(&app->voicesBox);
@@ -736,8 +741,14 @@ static void drawStats(const AppState *app, int uiScale, int barH) {
     snprintf(lines[1], sizeof lines[1], "notes %s / %s", passedStr, totalStr);
     snprintf(lines[2], sizeof lines[2], "nps %s", npsStr);
     snprintf(lines[3], sizeof lines[3], "speed %.1fx | %.0f fps", audioSettings.speed, app->fps);
-    snprintf(lines[4], sizeof lines[4], "snd %d | load %d%%",
-             atomic_load(&audioEngine.statActiveVoices), atomic_load(&audioEngine.statCpuLoadPct));
+    int stamped = atomic_load(&audioEngine.statStampedNotes);
+    if (stamped) {
+        snprintf(lines[4], sizeof lines[4], "snd %d + %d stamped | load %d%%",
+                 atomic_load(&audioEngine.statActiveVoices), stamped, atomic_load(&audioEngine.statCpuLoadPct));
+    } else {
+        snprintf(lines[4], sizeof lines[4], "snd %d | load %d%%",
+                 atomic_load(&audioEngine.statActiveVoices), atomic_load(&audioEngine.statCpuLoadPct));
+    }
     drawStatBox(uiScale, barH + 4 * uiScale, lines, NUM_STAT_ROWS, 0xC9D1E0);
 
     if (app->notice == NOTICE_NONE || SDL_GetTicks() - app->noticeStart >= NOTICE_MS) {
@@ -756,6 +767,9 @@ static void drawStats(const AppState *app, int uiScale, int barH) {
         snprintf(line, size, "silent notes %s | velocity %d or lower", countStr, audioSettings.minVelocity);
         break;
     }
+    case NOTICE_STAMPS:
+        snprintf(line, size, "stamps %s", stampsEnabled ? "on" : "off");
+        break;
     case NOTICE_DIM:
         snprintf(line, size, "dim silent notes %s", dimSilentNotes ? "on" : "off");
         break;
@@ -791,7 +805,7 @@ static int drawHelpBox(int uiScale, int y) {
         "Play piano: Z S X D C V G B H N J M ,",
         "PageUp/PageDown  octave   or click keys",
         "; '  silent-note limit     P  drums",
-        "I  dim silent notes     L  voices per key (pool = 128 x)"
+        "I  dim silent notes     L  voices per key (pool = 128 x)     K  stamps on/off"
     };
     const int numLines = (int)(sizeof HELP_LINES / sizeof HELP_LINES[0]);
     int w = 0;
