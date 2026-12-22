@@ -99,9 +99,7 @@ static void seekAudioTo(double targetSec) {
     }
 
     memset(audioEngine.tailLen, 0, sizeof audioEngine.tailLen);
-    memset(audioEngine.tailL, 0, sizeof audioEngine.tailL);
-    memset(audioEngine.tailR, 0, sizeof audioEngine.tailR);
-    memset(audioEngine.tailSends, 0, sizeof audioEngine.tailSends);
+    memset(audioEngine.tailMix, 0, sizeof audioEngine.tailMix);
     flushOutputRing();
 }
 

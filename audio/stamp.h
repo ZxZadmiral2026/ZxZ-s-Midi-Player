@@ -107,8 +107,9 @@ typedef struct StampKind {
     struct StampKind *next;
     StampSound *sound;
     int pan, phase, live, sounding, lastUsed, numEvents;
-    float panL, panR, loudest;
-    uint16_t sends; float reverb, chorus;
+    uint16_t sends;
+    int parts; float gains[TSF_MIX_PARTS]; /* of the mix it goes to: 2 without sends */
+    float loudest;
     StampSlot *slots[STAMP_TIERS];
     int wheel[STAMP_WHEEL];
 } StampKind;
@@ -128,8 +129,8 @@ typedef struct {
 } StampKey;
 
 typedef struct { /* per thread */
-    float *ringL, *ringR, *ringSends[2], *spec[STAMP_TIERS][8] /* left, right, reverb and chorus: real and imaginary parts */, *re, *im, *fftIn;
-    int top[STAMP_TIERS], topSends[STAMP_TIERS];
+    float *ring[TSF_MIX_PARTS], *spec[STAMP_TIERS][TSF_MIX_PARTS][2] /* real and imaginary */, *re, *im, *fftIn;
+    int top[STAMP_TIERS][TSF_MIX_PARTS]; /* bins in use */
     float *fftWork;
     float *tmpRe, *tmpIm;
     uint16_t *freeSpec[STAMP_TIERS][STAMP_CLASSES + 1][STAMP_FREE];
@@ -143,8 +144,8 @@ static struct {
     atomic_int nextPhase;
     StampKey keys[128];
     StampWorker workers[MAXWORK + 1];
-    float *ring[STAMP_TIERS][4];
-    float tail[4][STAMP_N]; int tailLeft;
+    float *ring[STAMP_TIERS][TSF_MIX_PARTS];
+    float tail[TSF_MIX_PARTS][STAMP_N]; int tailLeft;
     StampFft fft[STAMP_TIERS];
     /* background thread */
     SDL_Thread *builder; SDL_mutex *lock; SDL_cond *wake, *idle;
@@ -191,7 +192,7 @@ static int stampMakePart(StampWorker *w, int tier, StampPart *part, const float 
     memset(re, 0, (n + 15) * sizeof(float));
     memset(im, 0, (n + 15) * sizeof(float));
     stampFftForward(&stamps.fft[tier], x, re, im, n, w->fftWork);
-    float *mag = w->ringL;
+    float *mag = w->ring[0];
     for (int i = 0; i < n; i++) {
         mag[i] = re[i] * re[i] + im[i] * im[i];
         if (mag[i] > biggest) biggest = mag[i];
@@ -374,9 +375,7 @@ static void stampInitTaps(void) {
 }
 
 static void stampInitWorker(StampWorker *w) {
-    w->ringL = stampAlloc(STAMP_RING);
-    w->ringR = stampAlloc(STAMP_RING);
-    for (int e = 0; e < 2; e++) w->ringSends[e] = stampAlloc(STAMP_RING);
+    for (int part = 0; part < TSF_MIX_PARTS; part++) w->ring[part] = stampAlloc(STAMP_RING);
     w->re = stampAlloc(STAMP_TOP + 32);
     w->im = stampAlloc(STAMP_TOP + 32);
     w->tmpRe = stampAlloc(STAMP_TOP + 32);
@@ -384,7 +383,7 @@ static void stampInitWorker(StampWorker *w) {
     w->fftIn = stampAlloc(2 * STAMP_TOP);
     w->fftWork = stampAlloc(4 * STAMP_TOP + 64);
     for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int e = 0; e < 8; e++) w->spec[t][e] = stampAlloc(stampSize[t] + 16);
+        for (int e = 0; e < 2 * TSF_MIX_PARTS; e++) w->spec[t][e / 2][e % 2] = stampAlloc(stampSize[t] + 16);
     }
 }
 
@@ -434,7 +433,7 @@ static void stampInit(void) {
     stampInitWorker(&stamps.buildWorker);
     for (int t = 0; t < STAMP_TIERS; t++) stampFftInit(&stamps.fft[t], 2 * stampSize[t], stampAlloc);
     for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int e = 0; e < 4; e++) stamps.ring[t][e] = stampAlloc(STAMP_RING);
+        for (int part = 0; part < TSF_MIX_PARTS; part++) stamps.ring[t][part] = stampAlloc(STAMP_RING);
     }
     stamps.lock = SDL_CreateMutex();
     stamps.wake = SDL_CreateCond();
@@ -597,13 +596,16 @@ static inline float stampEnvAt(const StampSound *s, int t) {
     return (p[0] + (p[1] - p[0]) * (t % STAMP_ENV_STEP) * (1.f / STAMP_ENV_STEP)) * (1.f / 65535.f);
 }
 
-/* Adds n samples of a sound that started f of a sample after a whole one, times gain */
-STAMP_AVX static void stampAddDirect(float *restrict outL, float *restrict outR, const short *restrict wave, float f, float gain, float panL, float panR, int n) {
+/* Adds n samples of a sound that started f of a sample after a whole one, times gain, to the thread's rings */
+STAMP_AVX static void stampAddDirect(StampWorker *w, const StampKind *kind, int at, const short *restrict wave, float f, float gain, int n) {
     float now = gain * (1.f - f), before = gain * f;
-    for (int i = 0; i < n; i++) {
-        float x = wave[i] * now + wave[i - 1] * before;
-        outL[i] += x * panL;
-        outR[i] += x * panR;
+    for (int part = 0; part < kind->parts; part += 2) {
+        float *restrict a = w->ring[part] + at, *restrict b = w->ring[part + 1] + at, gainA = kind->gains[part], gainB = kind->gains[part + 1];
+        for (int i = 0; i < n; i++) {
+            float x = wave[i] * now + wave[i - 1] * before;
+            a[i] += x * gainA;
+            b[i] += x * gainB;
+        }
     }
 }
 
@@ -636,13 +638,11 @@ static void stampCorrect(StampWorker *w, StampKey *k, StampKind *kind, StampEven
         int fadedFrom = step * STAMP_ENV_STEP > length || length > edge ? step * STAMP_ENV_STEP : length;
         float held = a * s->env[step] * (1.f / 65535.f), released = g * expf(-s->fade * (fadedFrom - from));
         if (s->releasedWave && t > s->releasedFrom) {
-            stampAddDirect(w->ringL + at, w->ringR + at, s->releasedWave + t - s->releasedFrom, fraction, released * s->waveScale, kind->panL, kind->panR, n);
-            if (kind->sends) stampAddDirect(w->ringSends[0] + at, w->ringSends[1] + at, s->releasedWave + t - s->releasedFrom, fraction, released * s->waveScale, kind->reverb, kind->chorus, n);
+            stampAddDirect(w, kind, at, s->releasedWave + t - s->releasedFrom, fraction, released * s->waveScale, n);
         } else {
             held += released;
         }
-        stampAddDirect(w->ringL + at, w->ringR + at, s->wave + t, fraction, held * s->waveScale, kind->panL, kind->panR, n);
-        if (kind->sends) stampAddDirect(w->ringSends[0] + at, w->ringSends[1] + at, s->wave + t, fraction, held * s->waveScale, kind->reverb, kind->chorus, n);
+        stampAddDirect(w, kind, at, s->wave + t, fraction, held * s->waveScale, n);
     }
 }
 
@@ -823,23 +823,14 @@ static void stampRunSlices(StampWorker *w, StampKey *k, StampKind *kind) {
             if (p == s->parts[t] - 1) stampDropSlot(w, k, s, t, slot);
         }
         if (!top) continue;
-        if (top > w->top[t]) {
-            for (int e = 0; e < 4; e++) memset(w->spec[t][e] + w->top[t], 0, (top - w->top[t]) * sizeof(float));
-            w->top[t] = top;
+        for (int part = 0; part < kind->parts; part++) {
+            float **spec = w->spec[t][part];
+            int *used = &w->top[t][part];
+            for (int e = 0; e < 2 && top > *used; e++) memset(spec[e] + *used, 0, (top - *used) * sizeof(float));
+            if (top > *used) *used = top;
+            stampAddScaled(spec[0], w->re, kind->gains[part], top);
+            stampAddScaled(spec[1], w->im, kind->gains[part], top);
         }
-        stampAddScaled(w->spec[t][0], w->re, kind->panL, top);
-        stampAddScaled(w->spec[t][1], w->im, kind->panL, top);
-        stampAddScaled(w->spec[t][2], w->re, kind->panR, top);
-        stampAddScaled(w->spec[t][3], w->im, kind->panR, top);
-        if (!kind->sends) continue;
-        if (top > w->topSends[t]) {
-            for (int e = 4; e < 8; e++) memset(w->spec[t][e] + w->topSends[t], 0, (top - w->topSends[t]) * sizeof(float));
-            w->topSends[t] = top;
-        }
-        stampAddScaled(w->spec[t][4], w->re, kind->reverb, top);
-        stampAddScaled(w->spec[t][5], w->im, kind->reverb, top);
-        stampAddScaled(w->spec[t][6], w->re, kind->chorus, top);
-        stampAddScaled(w->spec[t][7], w->im, kind->chorus, top);
     }
     kind->live = live || kind->numEvents;
     kind->sounding = sounding;
@@ -869,26 +860,26 @@ static void stampRenderKey(int workerId, int key) {
     }
 }
 
-/* One tier and side (or effect) of the output: adds up the threads' spectra and turns them into sound */
+/* One tier and part of the output: adds up the threads' spectra and turns them into sound */
 static int stampOutputJobs(int workerId, int workIdx) {
     int numDone = 0;
     uint64_t ticket;
     StampWorker *w = &stamps.workers[workerId];
     for (; workIdx >= 0; workIdx = claimWork(&ticket), numDone++) {
-        int t = STAMP_TIERS - 1 - workIdx / 4, side = workIdx & 3, size = stampSize[t], any = 0;
+        int t = STAMP_TIERS - 1 - workIdx / TSF_MIX_PARTS, part = workIdx % TSF_MIX_PARTS, size = stampSize[t], any = 0;
         memset(w->re, 0, (size + 16) * sizeof(float));
         memset(w->im, 0, (size + 16) * sizeof(float));
         for (int i = 0; i <= audioEngine.numWorkers; i++) {
             const StampWorker *from = &stamps.workers[i];
-            int top = side < 2 ? from->top[t] : from->topSends[t];
+            int top = from->top[t][part];
             if (!top) continue;
             any = 1;
-            stampAddScaled(w->re, from->spec[t][side * 2], 1.f, top);
-            stampAddScaled(w->im, from->spec[t][side * 2 + 1], 1.f, top);
+            stampAddScaled(w->re, from->spec[t][part][0], 1.f, top);
+            stampAddScaled(w->im, from->spec[t][part][1], 1.f, top);
         }
         if (!any) continue;
         stampFftInverse(&stamps.fft[t], w->re, w->im, w->fftIn, w->fftWork);
-        float *ring = stamps.ring[t][side], norm = 1.f / (2 * size);
+        float *ring = stamps.ring[t][part], norm = 1.f / (2 * size);
         int at = (stamps.block * STAMP_N) & (STAMP_RING - 1), n = STAMP_RING - at < 2 * size ? STAMP_RING - at : 2 * size;
         stampAddScaled(ring + at, w->fftIn, norm, n);
         stampAddScaled(ring, w->fftIn + n, norm, 2 * size - n);
@@ -974,14 +965,11 @@ static void stampForgetNotes(void) {
         k->impulses = NULL;
     }
     for (int i = 0; i <= audioEngine.numWorkers; i++) {
-        memset(stamps.workers[i].ringL, 0, STAMP_RING * sizeof(float));
-        memset(stamps.workers[i].ringR, 0, STAMP_RING * sizeof(float));
-        for (int e = 0; e < 2; e++) memset(stamps.workers[i].ringSends[e], 0, STAMP_RING * sizeof(float));
+        for (int part = 0; part < TSF_MIX_PARTS; part++) memset(stamps.workers[i].ring[part], 0, STAMP_RING * sizeof(float));
         memset(stamps.workers[i].top, 0, sizeof stamps.workers[i].top);
-        memset(stamps.workers[i].topSends, 0, sizeof stamps.workers[i].topSends);
     }
     for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int e = 0; e < 4; e++) memset(stamps.ring[t][e], 0, STAMP_RING * sizeof(float));
+        for (int part = 0; part < TSF_MIX_PARTS; part++) memset(stamps.ring[t][part], 0, STAMP_RING * sizeof(float));
     }
     for (int i = 0; i <= audioEngine.numWorkers; i++) {
         StampWorker *w = &stamps.workers[i];
@@ -1186,10 +1174,11 @@ static StampKind *stampKindFor(StampKey *k, int key, const RegionInfo *region, c
     kind->sound = s;
     kind->pan = panKey;
     kind->sends = sends;
-    kind->reverb = tsf_send_reverb(sends);
-    kind->chorus = tsf_send_chorus(sends);
+    kind->parts = sends ? TSF_MIX_PARTS : 2;
+    kind->gains[2] = tsf_send_reverb(sends);
+    kind->gains[3] = tsf_send_chorus(sends);
     kind->lastUsed = (int)audioEngine.blockSerial;
-    tsf_pan_factors(panKey / 16384.f, &kind->panL, &kind->panR);
+    tsf_pan_factors(panKey / 16384.f, &kind->gains[0], &kind->gains[1]);
     kind->phase = atomic_fetch_add(&stamps.nextPhase, 1) & 0xFFFF;
     kind->next = k->kinds;
     k->kinds = kind;
@@ -1283,47 +1272,40 @@ static int stampSounding(void) {
 }
 
 /* After the keys: the stamps' output of this block */
-static void stampFinishBlock(float *outL, float *outR, int frames) {
+static void stampFinishBlock(float *out, int frames) {
     if (stamps.active) {
-        publishWork(WORK_STAMP, 4 * STAMP_TIERS, 4 * STAMP_TIERS - 1);
+        publishWork(WORK_STAMP, TSF_MIX_PARTS * STAMP_TIERS, TSF_MIX_PARTS * STAMP_TIERS - 1);
         uint64_t ticket;
         int numDone = stampOutputJobs(0, claimWork(&ticket));
         if (!reportWork(ticket, numDone)) {
             SDL_SemWait(audioEngine.workerDone);
         }
-        float mix[4][STAMP_N] = { { 0 } };
+        float mix[TSF_MIX_PARTS][STAMP_N] = { { 0 } };
         int at = (stamps.block * STAMP_N) & (STAMP_RING - 1), live = 0;
         for (int i = 0; i <= audioEngine.numWorkers; i++) {
             StampWorker *w = &stamps.workers[i];
-            stampAddScaled(mix[0], w->ringL + at, 1.f, STAMP_N);
-            stampAddScaled(mix[1], w->ringR + at, 1.f, STAMP_N);
-            memset(w->ringL + at, 0, STAMP_N * sizeof(float));
-            memset(w->ringR + at, 0, STAMP_N * sizeof(float));
-            for (int e = 0; e < 2; e++) {
-                stampAddScaled(mix[2 + e], w->ringSends[e] + at, 1.f, STAMP_N);
-                memset(w->ringSends[e] + at, 0, STAMP_N * sizeof(float));
+            for (int part = 0; part < TSF_MIX_PARTS; part++) {
+                stampAddScaled(mix[part], w->ring[part] + at, 1.f, STAMP_N);
+                memset(w->ring[part] + at, 0, STAMP_N * sizeof(float));
             }
             memset(w->top, 0, sizeof w->top);
-            memset(w->topSends, 0, sizeof w->topSends);
         }
         for (int t = 0; t < STAMP_TIERS; t++) {
-            for (int e = 0; e < 4; e++) {
-                stampAddScaled(mix[e], stamps.ring[t][e] + at, 1.f, STAMP_N);
-                memset(stamps.ring[t][e] + at, 0, STAMP_N * sizeof(float));
+            for (int part = 0; part < TSF_MIX_PARTS; part++) {
+                stampAddScaled(mix[part], stamps.ring[t][part] + at, 1.f, STAMP_N);
+                memset(stamps.ring[t][part] + at, 0, STAMP_N * sizeof(float));
             }
         }
         for (int key = 0; key < 128; key++) live |= stamps.keys[key].live;
         if (stamps.stopping) {
             for (int i = 0; i < STAMP_N; i++) {
                 float fade = 1.f - (i + 1) / (float)STAMP_N;
-                for (int e = 0; e < 4; e++) stamps.tail[e][i] = mix[e][i] * fade;
+                for (int part = 0; part < TSF_MIX_PARTS; part++) stamps.tail[part][i] = mix[part][i] * fade;
             }
             stamps.tailLeft = STAMP_N;
             stampForgetNotes();
         } else {
-            stampAddScaled(outL, mix[0], 1.f, STAMP_N);
-            stampAddScaled(outR, mix[1], 1.f, STAMP_N);
-            for (int e = 0; e < 2; e++) stampAddScaled(outL + (e + 1) * TSF_SEND_STRIDE, mix[2 + e], 1.f, STAMP_N);
+            for (int part = 0; part < TSF_MIX_PARTS; part++) stampAddScaled(out + part * TSF_MIX_STRIDE, mix[part], 1.f, STAMP_N);
             stamps.block++;
             stamps.idleBlocks = live ? 0 : stamps.idleBlocks + 1;
             if (stamps.idleBlocks > STAMP_RING / STAMP_N) stampForgetNotes(); /* all has been played */
@@ -1332,9 +1314,7 @@ static void stampFinishBlock(float *outL, float *outR, int frames) {
     stamps.stopping = 0;
     if (stamps.tailLeft) {
         int n = stamps.tailLeft < frames ? stamps.tailLeft : frames, from = STAMP_N - stamps.tailLeft;
-        stampAddScaled(outL, stamps.tail[0] + from, 1.f, n);
-        stampAddScaled(outR, stamps.tail[1] + from, 1.f, n);
-        for (int e = 0; e < 2; e++) stampAddScaled(outL + (e + 1) * TSF_SEND_STRIDE, stamps.tail[2 + e] + from, 1.f, n);
+        for (int part = 0; part < TSF_MIX_PARTS; part++) stampAddScaled(out + part * TSF_MIX_STRIDE, stamps.tail[part] + from, 1.f, n);
         stamps.tailLeft -= n;
     }
 }

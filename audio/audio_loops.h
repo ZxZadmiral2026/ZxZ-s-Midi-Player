@@ -311,16 +311,16 @@ static void loopTendKey(int key) {
 }
 
 /* Plays the groups of a key. */
-static void loopRenderKey(int key, struct tsf_lanes *lanes, int frames, float *outL, float *outR) {
+static void loopRenderKey(int key, struct tsf_lanes *lanes, int frames, float *out) {
     tsf source = *audioEngine.soundFont; /* with a group's buffer in place of the samples */
     for (uint64_t left = loopGroupsUsed[key]; left; left &= left - 1) {
         int i = __builtin_ctzll(left);
         LoopGroup *g = &loopGroups[key][i];
         source.floatSamples = g->buffer;
-        if (!tsf_lanes_add(&source, lanes, &g->voice, 0, frames, outL, outR)) {
+        if (!tsf_lanes_add(&source, lanes, &g->voice, 0, frames, out)) {
             float mono[BLOCK] = {0};
             tsf_voice_render_mono(&source, &g->voice, mono, frames);
-            mixMonoPanned(mono, outL, outR, frames, g->voice.panFactorLeft, g->voice.panFactorRight, g->voice.ampenv.sends);
+            mixMono(mono, out, frames, voiceMixOf(&g->voice));
         }
     }
     loopClock[key] += (uint32_t)frames;
@@ -475,8 +475,8 @@ static void loopTryMerge(int key, int voiceIdx, int *budget) {
         const struct tsf_voice *gv = &other->voice;
         if (loopGroupIds[key][i] != id || other->source != rg || other->channel != voice->playingChannel ||
             other->segment != segment || gv->pitchRatio != voice->pitchRatio || gv->ampenv.slope != voice->ampenv.slope ||
-            gv->modenv.segment != voice->modenv.segment || gv->lowpass.QInv != voice->lowpass.QInv || gv->panFactorLeft != voice->panFactorLeft ||
-            gv->panFactorRight != voice->panFactorRight || gv->ampenv.sends != voice->ampenv.sends || (gain > 0.f && (gv->ampenv.level < 1e-6f || gv->noteGain < 1e-6f))) {
+            gv->modenv.segment != voice->modenv.segment || gv->lowpass.QInv != voice->lowpass.QInv || !sameMix(voiceMixOf(gv), voiceMixOf(voice)) ||
+            (gain > 0.f && (gv->ampenv.level < 1e-6f || gv->noteGain < 1e-6f))) {
             continue;
         }
         int until = gv->modenv.samplesUntilNextSegment < voice->modenv.samplesUntilNextSegment ? gv->modenv.samplesUntilNextSegment
@@ -551,7 +551,7 @@ static void loopClearKey(int key) { (void)key; }
 static void loopFreeAll(void) {}
 static void loopSyncChannels(int key) { (void)key; }
 static void loopTendKey(int key) { (void)key; }
-static void loopRenderKey(int key, struct tsf_lanes *lanes, int frames, float *outL, float *outR) { (void)key, (void)lanes, (void)frames, (void)outL, (void)outR; }
+static void loopRenderKey(int key, struct tsf_lanes *lanes, int frames, float *out) { (void)key, (void)lanes, (void)frames, (void)out; }
 static void loopTryMerge(int key, int voiceIdx, int *budget) { (void)key, (void)voiceIdx, (void)budget; }
 #endif
 

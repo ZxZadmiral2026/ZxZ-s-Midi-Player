@@ -22,7 +22,7 @@ static void env(struct tsf_envelope* e)
 int main(void)
 {
 	if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))) { puts("no AVX2+FMA on this CPU: nothing to compare"); return 0; }
-	static struct tsf_region rg[NV]; static struct tsf_voice A[NV], B[NV]; static float aL[BLK], aR[BLK], bL[BLK], bR[BLK], mono[BLK];
+	static struct tsf_region rg[NV]; static struct tsf_voice A[NV], B[NV]; static float mixA[TSF_MIX_SIZE], mixB[TSF_MIX_SIZE], mono[BLK]; float *const aL = mixA, *const aR = mixA + TSF_MIX_STRIDE, *const bL = mixB, *const bR = mixB + TSF_MIX_STRIDE;
 	tsf f; memset(&f, 0, sizeof f); f.fontSamples = inputs; f.outSampleRate = 48000; f.outputmode = TSF_STEREO_INTERLEAVED; srand(5);
 	long long taken[2][2] = {{0}}, refused = 0, died = 0, dieMismatch = 0; double worst = -999, worstStop = -999; int rc = 0;
 	for (int trial = 0; trial < 1800; trial++)
@@ -55,18 +55,18 @@ int main(void)
 		double es = 0, rs = 0;
 		for (int b = 0; b < NB; b++)
 		{
-			memset(aL, 0, sizeof aL); memset(aR, 0, sizeof aR); memset(bL, 0, sizeof bL); memset(bR, 0, sizeof bR);
+			memset(mixA, 0, sizeof mixA); memset(mixB, 0, sizeof mixB);
 			for (int k = 0; k < NV; k++)
 			{
 				if (b && chance(5) && A[k].playingPreset != -1 && A[k].ampenv.segment < TSF_SEGMENT_RELEASE) { tsf_voice_end(&f, &A[k]); tsf_voice_end(&f, &B[k]); }
 				int s = b ? 0 : start[k], stop = (stops && chance(10) && A[k].playingPreset != -1 && A[k].ampenv.segment < TSF_SEGMENT_RELEASE ? s + rand() % (BLK - s) : -1);
 				for (int pass = 0; pass < 2; pass++)
 				{
-					struct tsf_voice* v = pass ? &B[k] : &A[k]; float *oL = pass ? bL : aL, *oR = pass ? bR : aR;
+					struct tsf_voice* v = pass ? &B[k] : &A[k]; float *oL = pass ? bL : aL, *oR = oL + TSF_MIX_STRIDE;
 					if (v->playingPreset == -1) continue;
 					if (pass)
 					{
-						if (tsf_lanes_add_until(&f, &lanes, v, s, stop, BLK, oL, oR)) { taken[v->lowpass.active != 0][v->loopEnd != 0]++; continue; }
+						if (tsf_lanes_add_until(&f, &lanes, v, s, stop, BLK, oL)) { taken[v->lowpass.active != 0][v->loopEnd != 0]++; continue; }
 						refused++;
 					}
 					memset(mono, 0, sizeof mono); if (stop < 0) tsf_voice_render_mono(&f, v, mono + s, BLK - s);
@@ -74,7 +74,7 @@ int main(void)
 					for (int i = 0; i < BLK; i++) { oL[i] += mono[i] * v->panFactorLeft; oR[i] += mono[i] * v->panFactorRight; }
 				}
 			}
-			tsf_lanes_flush(&lanes, bL, bR);
+			tsf_lanes_flush(&lanes, bL);
 			for (int k = 0; k < NV; k++) { died += A[k].playingPreset == -1; dieMismatch += (A[k].playingPreset == -1) != (B[k].playingPreset == -1); }
 			for (int i = 0; i < BLK; i++) { es += pow(aL[i] - bL[i], 2) + pow(aR[i] - bR[i], 2); rs += (double)aL[i] * aL[i] + (double)aR[i] * aR[i]; }
 		}

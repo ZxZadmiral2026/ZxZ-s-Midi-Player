@@ -380,9 +380,8 @@ static int buildPresetCache(tsf *sf, int layers) {
             }
             for (int k = rg->lokey; k <= rg->hikey && k < 128; k++) {
                 cache->keyRegions[k].count++;
-                if (rg->group && !cache->exclusive[k]) {
-                    cache->exclusive[k] = (uint16_t)rg->group;
-                    cache->hasExclusive = 1;
+                if (!cache->exclusive[k]) {
+                    cache->exclusive[k] = (uint8_t)rg->group;
                 }
                 totalKeyRegEntries++;
                 for (int v = rg->lovel; v <= rg->hivel && v < 128; v++) {
@@ -509,9 +508,7 @@ static void setupVoicePool(void) {
         audioEngine.voiceTiming[i].retrigTail = -1;
     }
     memset(audioEngine.tailLen, 0, sizeof audioEngine.tailLen);
-    memset(audioEngine.tailL, 0, sizeof audioEngine.tailL);
-    memset(audioEngine.tailR, 0, sizeof audioEngine.tailR);
-    memset(audioEngine.tailSends, 0, sizeof audioEngine.tailSends);
+    memset(audioEngine.tailMix, 0, sizeof audioEngine.tailMix);
 
     for (int k = 0; k < 128; k++) {
         audioEngine.freeVoiceStack[k] = audioEngine.freeVoiceBuf + (size_t)k * V;

@@ -161,8 +161,7 @@ typedef struct {
 typedef struct {
     KeyRegionList keyRegions[128];
     RegionInfo *regionInfos;
-    uint16_t exclusive[128]; /* the exclusive class of each key's sound, 0 = none */
-    uint8_t hasExclusive;
+    uint8_t exclusive[128]; /* the exclusive class of each key's sound, 0 = none */
     const RegionInfo **keyRegionBuf;
     float **remainEnergy; /* normalized cumulative remaining energy per chunk, NULL for loops */
     int numRegions;
@@ -224,6 +223,7 @@ typedef struct {
     uint8_t channel;
     uint8_t sustainHeld;
     uint8_t sostenutoHeld;
+    uint8_t exclusive; /* class of the note's sound, see PresetCache */
 } VoiceSlot;
 
 typedef struct {
@@ -348,7 +348,7 @@ static struct {
     int dirtyChannelMask;
 
     /* Notes of this block that end others of their exclusive class (hi-hats) */
-    struct { long long clock; uint16_t group; uint8_t channel; } cuts[MAX_CUTS];
+    struct { long long clock; uint8_t exclusive, channel; } cuts[MAX_CUTS];
     int numCuts;
 
     EventReader eventReader;
@@ -469,20 +469,16 @@ static struct {
      * that wakes up late sees either a finished job or the new one, never a mixture. */
     _Atomic uint64_t workTicket;
     atomic_int workItemsDone;
-    int workerMixed[MAXWORK + 1]; /* this worker's accL / accR belong to the current block */
+    int workerMixed[MAXWORK + 1]; /* this worker's mix belongs to the current block */
     int ingestKeys[128];
     int numIngestKeys;
     RenderWorkItem workItems[MAXWORKITEMS];
     int numWorkItems;
     int renderFrames;
-    float accL[MAXWORK + 1][3 * TSF_SEND_STRIDE]; /* and what goes to the reverb and the chorus, see tsf_sends */
-    float accR[MAXWORK + 1][BLOCK];
+    float mix[MAXWORK + 1][TSF_MIX_SIZE]; /* left, right and what goes to the effects, see TSF_MIX_STRIDE; [0]: the sum */
     float monoBuf[MAXWORK + 1][BLOCK];
-    float keyBufL[MAXWORK + 1][3 * TSF_SEND_STRIDE]; /* like accL */
-    float keyBufR[MAXWORK + 1][BLOCK];
-    float tailL[MAXWORK + 1][TAIL_MAX];
-    float tailR[MAXWORK + 1][TAIL_MAX];
-    float tailSends[MAXWORK + 1][2][TAIL_MAX];
+    float keyMix[MAXWORK + 1][TSF_MIX_SIZE];
+    float tailMix[MAXWORK + 1][TSF_MIX_SIZE]; /* crossfades that reach into the next block */
     int tailLen[MAXWORK + 1];
 
     int dense;      /* this block trades precision for speed, see DENSE_FROM */

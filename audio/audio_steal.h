@@ -431,6 +431,7 @@ static int replaceSlotInPlace(int key, KeyVoiceRing *ring, int pick, VoiceSlot *
     victim->levelBlock = (int)audioEngine.blockSerial;
     victim->isReleasing = 0;
     victim->channel = (uint8_t)channelIdx;
+    victim->exclusive = audioEngine.presets[match[0]->presetIndex].exclusive[key];
     victim->sustainHeld = 0;
     victim->sostenutoHeld = 0;
     victim->startClock = absClock;
@@ -530,7 +531,8 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
         .levelBlock  = (int)audioEngine.blockSerial,
         .startClock  = absClock,
         .kickBlock   = -1,
-        .channel     = (uint8_t)channelIdx
+        .channel     = (uint8_t)channelIdx,
+        .exclusive   = audioEngine.presets[presetIdx].exclusive[key]
     };
     if (!startVoiceSlotOnChannel(key, channelIdx, velocity, gain, &slot, delaySamples, advanceSamples)) {
         return 0;
@@ -549,40 +551,35 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
     return slot.numVoices;
 }
 
+/* The exclusive class of a channel's sound for a key */
+static uint8_t exclusiveClass(int channelIdx, int key) {
+    int preset = audioEngine.channels[channelIdx].presetIndex;
+    return preset >= 0 && preset < audioEngine.numPresets ? audioEngine.presets[preset].exclusive[key] : 0;
+}
+
 /* Collects the block's notes with an exclusive class. Before the keys are handled, which happens in parallel. */
 static void findExclusiveNotes(void) {
     audioEngine.numCuts = 0;
-    unsigned channels = 0;
-    for (int ch = 0; ch < 16; ch++) {
-        int preset = audioEngine.channels[ch].presetIndex;
-        if (preset >= 0 && preset < audioEngine.numPresets && audioEngine.presets[preset].hasExclusive) {
-            channels |= 1u << ch;
-        }
-    }
-    if (!audioSettings.drumsEnabled) {
-        channels &= ~(1u << 9);
-    }
-    for (int key = 0; key < 128 && channels; key++) {
-        int any = 0;
-        for (unsigned left = channels; left; left &= left - 1) {
-            any |= audioEngine.presets[audioEngine.channels[__builtin_ctz(left)].presetIndex].exclusive[key];
+    for (int key = 0; key < 128; key++) {
+        uint8_t classes[16], any = 0;
+        for (int ch = 0; ch < 16; ch++) {
+            classes[ch] = ch == 9 && !audioSettings.drumsEnabled ? 0 : exclusiveClass(ch, key);
+            any |= classes[ch];
         }
         const KeyTrack *track = &audioEngine.song->keys[key];
-        uint32_t first = audioEngine.nextNoteIndex[key], end = track->len - first > CUT_SCAN ? first + CUT_SCAN : track->len;
-        for (uint32_t i = first; any && i < end && audioEngine.numCuts < MAX_CUTS; i++) {
+        uint32_t i = audioEngine.nextNoteIndex[key], end = track->len - i > CUT_SCAN ? i + CUT_SCAN : track->len;
+        for (; any && i < end && audioEngine.numCuts < MAX_CUTS; i++) {
             const Note *note = noteCursorAt(&audioNoteCursors[key], track, i);
             if (note->startSec >= audioEngine.blockEventLimit) {
                 break;
             }
             int ch = noteChannel(note);
-            int group = channels >> ch & 1 ? audioEngine.presets[audioEngine.channels[ch].presetIndex].exclusive[key] : 0;
-            if (!group || noteVelocity(note) <= audioSettings.minVelocity) {
-                continue;
+            if (classes[ch] && noteVelocity(note) > audioSettings.minVelocity) {
+                double offset = ceil((note->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed);
+                audioEngine.cuts[audioEngine.numCuts].clock = audioEngine.sampleClock + (offset > 0.0 ? (long long)offset : 0);
+                audioEngine.cuts[audioEngine.numCuts].exclusive = classes[ch];
+                audioEngine.cuts[audioEngine.numCuts++].channel = (uint8_t)ch;
             }
-            double offset = ceil((note->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed);
-            audioEngine.cuts[audioEngine.numCuts].clock = audioEngine.sampleClock + (offset > 0.0 ? (long long)offset : 0);
-            audioEngine.cuts[audioEngine.numCuts].group = (uint16_t)group;
-            audioEngine.cuts[audioEngine.numCuts++].channel = (uint8_t)ch;
         }
     }
 }
@@ -592,25 +589,19 @@ static void applyExclusiveNotes(int key) {
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
     for (int i = 0; i < ring->count; i++) {
         VoiceSlot *slot = &ring->slots[i];
-        int preset = -1;
-        for (int j = 0; j < slot->numVoices && preset < 0; j++) {
-            if (slotVoiceValid(slot, j)) {
-                preset = audioEngine.soundFont->voices[slot->voiceIndices[j]].playingPreset;
+        int offset = INT32_MAX;
+        for (int c = 0; c < audioEngine.numCuts && slot->exclusive; c++) {
+            if (audioEngine.cuts[c].exclusive == slot->exclusive && audioEngine.cuts[c].channel == slot->channel && audioEngine.cuts[c].clock > slot->startClock) {
+                int at = (int)(audioEngine.cuts[c].clock - audioEngine.sampleClock);
+                offset = at < offset ? at : offset;
             }
         }
-        int group = preset >= 0 ? audioEngine.presets[preset].exclusive[key] : 0;
-        long long first = -1;
-        for (int c = 0; c < audioEngine.numCuts && group; c++) {
-            if (audioEngine.cuts[c].group == group && audioEngine.cuts[c].channel == slot->channel && audioEngine.cuts[c].clock > slot->startClock &&
-                (first < 0 || audioEngine.cuts[c].clock < first)) {
-                first = audioEngine.cuts[c].clock;
-            }
-        }
-        if (first < 0) {
+        if (offset == INT32_MAX) {
             continue;
         }
-        int offset = (int)(first - audioEngine.sampleClock);
-        offset = offset < 0 ? 0 : offset > audioEngine.blockFrames - 1 ? audioEngine.blockFrames - 1 : offset;
+        if (offset > audioEngine.blockFrames - 1) {
+            offset = audioEngine.blockFrames - 1;
+        }
         for (int j = 0; j < slot->numVoices; j++) {
             int vi = slotVoiceValid(slot, j) ? slot->voiceIndices[j] : -1;
             if (vi < 0 || audioEngine.soundFont->voices[vi].ampParams.release <= EXCLUSIVE_RELEASE_SEC) {

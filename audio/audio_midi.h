@@ -24,7 +24,7 @@ static void channelRecomputePitch(ChannelState *ch) {
 
 /* Depth of the vibrato in cents: the sound's own, and what mod wheel and channel pressure add. */
 static float channelVibrato(const ChannelState *ch, const struct tsf_region *rg) {
-    return (float)rg->vibLfoToPitch + rg->wheelToVib * (ch->modWheel / 128.f) + rg->pressureToVib * (ch->pressure / 128.f);
+    return (float)rg->vibLfoToPitch + rg->live[TSF_LIVE_WHEEL] * (ch->modWheel / 128.f) + rg->live[TSF_LIVE_PRESSURE] * (ch->pressure / 128.f);
 }
 
 /* What a voice sends to reverb and chorus, for its envelope's sends */
@@ -32,7 +32,8 @@ static uint16_t channelSends(const ChannelState *ch, const struct tsf_region *rg
     if (!effects.applied) {
         return 0;
     }
-    return tsf_sends(0.001f * ((float)rg->reverbSend + rg->cc91ToReverb * (ch->reverb / 128.f)), 0.001f * ((float)rg->chorusSend + rg->cc93ToChorus * (ch->chorus / 128.f)));
+    return tsf_sends(0.001f * ((float)rg->reverbSend + rg->live[TSF_LIVE_REVERB] * (ch->reverb / 128.f)),
+                     0.001f * ((float)rg->chorusSend + rg->live[TSF_LIVE_CHORUS] * (ch->chorus / 128.f)));
 }
 
 static int resolvePresetForChannel(int channelIdx, const ChannelState *ch) {
@@ -130,6 +131,21 @@ static void clearAllChannelDirtyFlags(void) {
     audioEngine.dirtyChannelMask = 0;
 }
 
+/* Tells the sounding notes of a channel, by one of its dirty flags. live = 0: only the state is followed (seeking). */
+static void channelChanged(int channelIdx, int *flag, int live) {
+    if (live) {
+        *flag = 1;
+        audioEngine.dirtyChannelMask |= (1 << channelIdx);
+    }
+}
+
+static void channelSetByte(int channelIdx, uint8_t *field, int val, int *flag, int live) {
+    if (*field != (uint8_t)val) {
+        *field = (uint8_t)val;
+        channelChanged(channelIdx, flag, live);
+    }
+}
+
 static void applyRpnDataEntry(ChannelState *ch, int channelIdx, int cc, int val, int live) {
     if (cc == 6) {
         ch->dataEntry = (uint16_t)((ch->dataEntry & 0x7F) | (val << 7));
@@ -139,22 +155,13 @@ static void applyRpnDataEntry(ChannelState *ch, int channelIdx, int cc, int val,
 
     if (ch->rpn == 0) {
         ch->pitchRange = (float)(ch->dataEntry >> 7) + 0.01f * (float)(ch->dataEntry & 0x7F);
-        if (live) {
-            ch->dirtyPitch = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyPitch, live);
     } else if (ch->rpn == 1) {
         ch->fineTune = ((float)ch->dataEntry - 8192.f) / 8192.f;
-        if (live) {
-            ch->dirtyPitch = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyPitch, live);
     } else if (ch->rpn == 2 && cc == 6) {
         ch->coarseTune = (float)val - 64.f;
-        if (live) {
-            ch->dirtyPitch = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyPitch, live);
     }
 }
 
@@ -167,68 +174,38 @@ static void applyChannelCC(ChannelState *ch, int channelIdx, int cc, int val, in
         ch->bankLsb = (uint8_t)val;
         break;
     case 1:
-        if (ch->modWheel != (uint8_t)val) {
-            ch->modWheel = (uint8_t)val;
-            if (live) {
-                ch->dirtyVibrato = 1;
-                audioEngine.dirtyChannelMask |= (1 << channelIdx);
-            }
-        }
+        channelSetByte(channelIdx, &ch->modWheel, val, &ch->dirtyVibrato, live);
         break;
     case 7:
         ch->volume = (uint16_t)(val << 7);
-        if (live) {
-            ch->dirtyGain = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyGain, live);
         break;
     case 39:
         ch->volume = (uint16_t)((ch->volume & 0x3F80) | val);
-        if (live) {
-            ch->dirtyGain = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyGain, live);
         break;
     case 11:
         ch->expression = (uint16_t)(val << 7);
-        if (live) {
-            ch->dirtyGain = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyGain, live);
         break;
     case 43:
         ch->expression = (uint16_t)((ch->expression & 0x3F80) | val);
-        if (live) {
-            ch->dirtyGain = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyGain, live);
         break;
     case 10:
         ch->pan = (uint16_t)(val == 127 ? 16383 : val << 7);
-        if (live) {
-            ch->dirtyPan = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyPan, live);
         break;
     case 42:
         ch->pan = (uint16_t)((ch->pan & 0x3F80) | val);
-        if (live) {
-            ch->dirtyPan = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->dirtyPan, live);
         break;
     case 91:
-    case 93: {
-        uint8_t *send = cc == 91 ? &ch->reverb : &ch->chorus;
-        if (*send != (uint8_t)val) {
-            *send = (uint8_t)val;
-            if (live) {
-                ch->dirtySends = 1;
-                audioEngine.dirtyChannelMask |= (1 << channelIdx);
-            }
-        }
+        channelSetByte(channelIdx, &ch->reverb, val, &ch->dirtySends, live);
         break;
-    }
+    case 93:
+        channelSetByte(channelIdx, &ch->chorus, val, &ch->dirtySends, live);
+        break;
     case 101:
         ch->rpn = (uint16_t)(((ch->rpn == 0xFFFF ? 0 : ch->rpn) & 0x7F) | (val << 7));
         break;
@@ -266,34 +243,16 @@ static void applyChannelCC(ChannelState *ch, int channelIdx, int cc, int val, in
         break;
     }
     case 71:
-        if (ch->resonance != (uint8_t)val) {
-            ch->resonance = (uint8_t)val;
-            if (live) {
-                ch->dirtyFilter = 1;
-                audioEngine.dirtyChannelMask |= (1 << channelIdx);
-            }
-        }
+        channelSetByte(channelIdx, &ch->resonance, val, &ch->dirtyFilter, live);
         break;
     case 74:
-        if (ch->cutoff != (uint8_t)val) {
-            ch->cutoff = (uint8_t)val;
-            if (live) {
-                ch->dirtyFilter = 1;
-                audioEngine.dirtyChannelMask |= (1 << channelIdx);
-            }
-        }
+        channelSetByte(channelIdx, &ch->cutoff, val, &ch->dirtyFilter, live);
         break;
     case 120:
-        if (live) {
-            ch->allSoundOff = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->allSoundOff, live);
         break;
     case 123:
-        if (live) {
-            ch->allNotesOff = 1;
-            audioEngine.dirtyChannelMask |= (1 << channelIdx);
-        }
+        channelChanged(channelIdx, &ch->allNotesOff, live);
         break;
     case 121:
         channelResetControllers(channelIdx, 0);
@@ -327,21 +286,12 @@ static void applyChannelEvent(const MidiEvent *ev, int live) {
         uint16_t wheel = (uint16_t)(ev->value & 0x3FFF);
         if (ch->pitchWheel != wheel) {
             ch->pitchWheel = wheel;
-            if (live) {
-                ch->dirtyPitch = 1;
-                audioEngine.dirtyChannelMask |= (1 << chIdx);
-            }
+            channelChanged(chIdx, &ch->dirtyPitch, live);
         }
         break;
     }
     case MIDI_EV_PRESSURE:
-        if (ch->pressure != (uint8_t)(ev->value & 127)) {
-            ch->pressure = (uint8_t)(ev->value & 127);
-            if (live) {
-                ch->dirtyVibrato = 1;
-                audioEngine.dirtyChannelMask |= (1 << chIdx);
-            }
-        }
+        channelSetByte(chIdx, &ch->pressure, ev->value & 127, &ch->dirtyVibrato, live);
         break;
     case MIDI_EV_CC:
         applyChannelCC(ch, chIdx, ev->cc, ev->value & 127, live);
@@ -403,18 +353,26 @@ static void applyMidiEventsUpTo(double limitSec) {
     }
 }
 
-static inline void mixMonoPanned(const float *mono, float *outL, float *outR, int frames, float panL, float panR, uint16_t sends) {
-    for (int i = 0; i < frames; i++) {
-        float m = mono[i];
-        outL[i] += m * panL;
-        outR[i] += m * panR;
-    }
-    if (sends) {
-        float reverb = tsf_send_reverb(sends), chorus = tsf_send_chorus(sends);
-        float *toReverb = outL + TSF_SEND_STRIDE, *toChorus = outL + 2 * TSF_SEND_STRIDE;
+/* How a voice goes into the mix */
+typedef struct {
+    float left, right;
+    uint16_t sends;
+} VoiceMix;
+
+static inline VoiceMix voiceMixOf(const struct tsf_voice *voice) {
+    return (VoiceMix){ voice->panFactorLeft, voice->panFactorRight, voice->ampenv.sends };
+}
+
+static inline int sameMix(VoiceMix a, VoiceMix b) {
+    return a.left == b.left && a.right == b.right && a.sends == b.sends;
+}
+
+/* out: the parts of a mix, see TSF_MIX_STRIDE */
+static inline void mixMono(const float *mono, float *out, int frames, VoiceMix mix) {
+    const float gains[TSF_MIX_PARTS] = { mix.left, mix.right, tsf_send_reverb(mix.sends), tsf_send_chorus(mix.sends) };
+    for (int part = 0; part < (mix.sends ? TSF_MIX_PARTS : 2); part++, out += TSF_MIX_STRIDE) {
         for (int i = 0; i < frames; i++) {
-            toReverb[i] += mono[i] * reverb;
-            toChorus[i] += mono[i] * chorus;
+            out[i] += mono[i] * gains[part];
         }
     }
 }
