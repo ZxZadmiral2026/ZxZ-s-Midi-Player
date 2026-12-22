@@ -19,7 +19,8 @@ enum MidiEventType {
     MIDI_EV_CC        = 1,
     MIDI_EV_PROGRAM   = 2,
     MIDI_EV_PITCH     = 3,
-    MIDI_EV_SYS_RESET = 4
+    MIDI_EV_SYS_RESET = 4,
+    MIDI_EV_PRESSURE  = 5  /* channel pressure */
 };
 
 /* One decoded channel event (the compact stream stores these as bytes). */

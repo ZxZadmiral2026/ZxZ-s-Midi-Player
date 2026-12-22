@@ -476,7 +476,7 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
         return 0;
     }
 
-    if (stampTakeNote(key, channelIdx, velAmp * gain * audioEngine.channels[channelIdx].gain, endSec, delaySamples, advanceSamples, match, need)) {
+    if (stampTakeNote(key, channelIdx, velocity, gain * audioEngine.channels[channelIdx].gain, endSec, delaySamples, advanceSamples, match, need)) {
         return need;
     }
 
@@ -549,6 +549,84 @@ static int triggerNoteVoice(int key, int channelIdx, int velocity, float endSec,
     return slot.numVoices;
 }
 
+/* Collects the block's notes with an exclusive class. Before the keys are handled, which happens in parallel. */
+static void findExclusiveNotes(void) {
+    audioEngine.numCuts = 0;
+    unsigned channels = 0;
+    for (int ch = 0; ch < 16; ch++) {
+        int preset = audioEngine.channels[ch].presetIndex;
+        if (preset >= 0 && preset < audioEngine.numPresets && audioEngine.presets[preset].hasExclusive) {
+            channels |= 1u << ch;
+        }
+    }
+    if (!audioSettings.drumsEnabled) {
+        channels &= ~(1u << 9);
+    }
+    for (int key = 0; key < 128 && channels; key++) {
+        int any = 0;
+        for (unsigned left = channels; left; left &= left - 1) {
+            any |= audioEngine.presets[audioEngine.channels[__builtin_ctz(left)].presetIndex].exclusive[key];
+        }
+        const KeyTrack *track = &audioEngine.song->keys[key];
+        uint32_t first = audioEngine.nextNoteIndex[key], end = track->len - first > CUT_SCAN ? first + CUT_SCAN : track->len;
+        for (uint32_t i = first; any && i < end && audioEngine.numCuts < MAX_CUTS; i++) {
+            const Note *note = noteCursorAt(&audioNoteCursors[key], track, i);
+            if (note->startSec >= audioEngine.blockEventLimit) {
+                break;
+            }
+            int ch = noteChannel(note);
+            int group = channels >> ch & 1 ? audioEngine.presets[audioEngine.channels[ch].presetIndex].exclusive[key] : 0;
+            if (!group || noteVelocity(note) <= audioSettings.minVelocity) {
+                continue;
+            }
+            double offset = ceil((note->startSec - audioEngine.blockStartPos) * RATE / audioEngine.blockSpeed);
+            audioEngine.cuts[audioEngine.numCuts].clock = audioEngine.sampleClock + (offset > 0.0 ? (long long)offset : 0);
+            audioEngine.cuts[audioEngine.numCuts].group = (uint16_t)group;
+            audioEngine.cuts[audioEngine.numCuts++].channel = (uint8_t)ch;
+        }
+    }
+}
+
+/* Ends the key's sounds that a later note of their exclusive class cuts off in this block. */
+static void applyExclusiveNotes(int key) {
+    KeyVoiceRing *ring = &audioEngine.keyRings[key];
+    for (int i = 0; i < ring->count; i++) {
+        VoiceSlot *slot = &ring->slots[i];
+        int preset = -1;
+        for (int j = 0; j < slot->numVoices && preset < 0; j++) {
+            if (slotVoiceValid(slot, j)) {
+                preset = audioEngine.soundFont->voices[slot->voiceIndices[j]].playingPreset;
+            }
+        }
+        int group = preset >= 0 ? audioEngine.presets[preset].exclusive[key] : 0;
+        long long first = -1;
+        for (int c = 0; c < audioEngine.numCuts && group; c++) {
+            if (audioEngine.cuts[c].group == group && audioEngine.cuts[c].channel == slot->channel && audioEngine.cuts[c].clock > slot->startClock &&
+                (first < 0 || audioEngine.cuts[c].clock < first)) {
+                first = audioEngine.cuts[c].clock;
+            }
+        }
+        if (first < 0) {
+            continue;
+        }
+        int offset = (int)(first - audioEngine.sampleClock);
+        offset = offset < 0 ? 0 : offset > audioEngine.blockFrames - 1 ? audioEngine.blockFrames - 1 : offset;
+        for (int j = 0; j < slot->numVoices; j++) {
+            int vi = slotVoiceValid(slot, j) ? slot->voiceIndices[j] : -1;
+            if (vi < 0 || audioEngine.soundFont->voices[vi].ampParams.release <= EXCLUSIVE_RELEASE_SEC) {
+                continue; /* ends as fast already, maybe because of an earlier cut */
+            }
+            loopLeave(vi);
+            audioEngine.soundFont->voices[vi].ampParams.release = EXCLUSIVE_RELEASE_SEC;
+            VoiceTiming *vt = &audioEngine.voiceTiming[vi];
+            if (vt->stopOffset < 0 || offset < vt->stopOffset) {
+                vt->stopOffset = offset;
+            }
+        }
+        slot->isReleasing = 1;
+    }
+}
+
 /* Release finished slots at their own end sample (respecting sustain/sostenuto) and drop dead ones. */
 static void tendKeySlots(int key, double cutoffSec, int releaseAll) {
     KeyVoiceRing *ring = &audioEngine.keyRings[key];
@@ -616,7 +694,7 @@ static void syncKeyChannelStates(int key) {
             slotReleaseAt(slot, 0);
             keyRingHeapUpdate(ring, i);
         }
-        if (ch->dirtyGain || ch->dirtyPan || ch->dirtyPitch || ch->dirtyFilter) {
+        if (ch->dirtyGain || ch->dirtyPan || ch->dirtySends || ch->dirtyPitch || ch->dirtyFilter || ch->dirtyVibrato) {
             for (int j = 0; j < slot->numVoices; j++) {
                 if (!slotVoiceValid(slot, j)) {
                     continue;
@@ -625,6 +703,10 @@ static void syncKeyChannelStates(int key) {
                 struct tsf_voice *voice = &audioEngine.soundFont->voices[vi];
                 const VoiceTiming *vt = &audioEngine.voiceTiming[vi];
                 applyChannelChangesToVoice(voice, vt, ch); /* loopSyncChannels has done the same to the groups, so merged voices can stay */
+                if (ch->dirtyVibrato) {
+                    loopLeave(vi);
+                    voice->vibToPitch = channelVibrato(ch, voice->region);
+                }
                 if (ch->dirtyFilter) {
                     loopLeave(vi);
                     applyChannelFilterToVoice(voice, vt, ch, vt->fresh);
@@ -892,6 +974,9 @@ static void advanceKeyNotes(int key) {
 
     audioEngine.nextNoteIndex[key] = i;
     if (audioEngine.soundFont && audioEngine.voicesPerKey) {
+        if (audioEngine.numCuts) {
+            applyExclusiveNotes(key);
+        }
         tendKeySlots(key, limitSec, 0);
         reclaimKeyVoices(key); /* here rather than in renderAllVoices, so that it runs in parallel too */
         audioEngine.keyReclaimed[key] = 1;
@@ -922,6 +1007,11 @@ static void advanceSongBlock(int frames) {
     audioEngine.blockEventLimit = (float)eventLimit;
 
     applyMidiEventsUpTo(eventLimit);
+
+    audioEngine.numCuts = 0;
+    if (audioEngine.soundFont && audioEngine.voicesPerKey) {
+        findExclusiveNotes();
+    }
 
     audioEngine.numIngestKeys = 0;
     int needParallel = 0, sounding = 0, soundingKeys = 0;

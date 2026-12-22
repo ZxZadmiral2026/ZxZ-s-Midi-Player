@@ -106,9 +106,7 @@ static void voiceInitFromRegion(struct tsf_voice *voice, int key, int channelIdx
     const ChannelState *ch = &audioEngine.channels[channelIdx & 15];
     struct tsf_region *rg = (struct tsf_region *)info->region;
 
-    float fv = velocityCurve(velocity);
-    float velGainDB = tsf_gainToDecibels(gain) - tsf_gainToDecibels(1.0f / fv);
-    float baseGainDB = info->baseGainDB + velGainDB;
+    float baseGainDB = info->baseGainDB + tsf_gainToDecibels(gain) + tsf_velocity_dB(rg, velocity);
 
     voice->region = rg;
     voice->playingPreset = info->presetIndex;
@@ -118,11 +116,10 @@ static void voiceInitFromRegion(struct tsf_voice *voice, int key, int channelIdx
     voice->heldSustain = 0;
     voice->fxPos = 0;
     voice->lpFres = TSF_NOT_SOUNDED;
+    voice->vibToPitch = channelVibrato(ch, rg);
     applyChannelGainToVoice(voice, baseGainDB, ch);
 
-    double note = key + rg->transpose + rg->tune / 100.0;
-    double adjustedPitch = rg->pitch_keycenter + (note - rg->pitch_keycenter) * (rg->pitch_keytrack / 100.0);
-    double basePitchTC = adjustedPitch * 100.0;
+    double basePitchTC = tsf_region_cents(rg, key);
 
     voice->pitchInputTimecents = basePitchTC + ch->pitchSemis * 100.0;
     voice->pitchOutputFactor = info->pitchOutputFactor;
@@ -134,8 +131,9 @@ static void voiceInitFromRegion(struct tsf_voice *voice, int key, int channelIdx
     voice->loopStart = info->loopStart;
     voice->loopEnd = info->loopEnd;
 
-    tsf_voice_envelope_setup(&voice->ampenv, &rg->ampenv, key, (short)velocity, TSF_TRUE, sf->outSampleRate);
-    tsf_voice_envelope_setup(&voice->modenv, &rg->modenv, key, (short)velocity, TSF_FALSE, sf->outSampleRate);
+    tsf_voice_envelope_setup(&voice->ampenv, &rg->ampenv, key, TSF_TRUE, sf->outSampleRate);
+    tsf_voice_envelope_setup(&voice->modenv, &rg->modenv, key, TSF_FALSE, sf->outSampleRate);
+    voice->ampenv.sends = channelSends(ch, rg);
     voice->lowpass = info->lowpass;
     tsf_voice_lfo_setup(&voice->modlfo, rg->delayModLFO, rg->freqModLFO, sf->outSampleRate);
     tsf_voice_lfo_setup(&voice->viblfo, rg->delayVibLFO, rg->freqVibLFO, sf->outSampleRate);
@@ -355,9 +353,8 @@ static int buildPresetCache(tsf *sf, int layers) {
                 ri->regionIndex = r;
                 ri->isLooped = (uint8_t)(doLoop ? 1 : 0);
                 ri->pan = rg->pan;
-                ri->panLeft = TSF_SQRTF(0.5f - rg->pan);
-                ri->panRight = TSF_SQRTF(0.5f + rg->pan);
-                ri->baseGainDB = sf->globalGainDB - rg->attenuation;
+                tsf_pan_factors(rg->pan, &ri->panLeft, &ri->panRight);
+                ri->baseGainDB = sf->globalGainDB + tsf_region_gainDB(rg);
                 ri->pitchOutputFactor = rg->sample_rate /
                     (tsf_timecents2Secsd(rg->pitch_keycenter * 100.0) * sf->outSampleRate);
                 ri->loopStart = doLoop ? rg->loop_start : 0;
@@ -366,7 +363,7 @@ static int buildPresetCache(tsf *sf, int layers) {
                 float fc = (rg->initialFilterFc <= 13500)
                                ? (tsf_cents2Hertz((float)rg->initialFilterFc) / sf->outSampleRate)
                                : 1.0f;
-                ri->baseFilterQInv = (float)(1.0 / TSF_POW(10.0, (rg->initialFilterQ / 10.0f) / 20.0));
+                ri->baseFilterQInv = tsf_region_qinv(rg);
                 ri->lowpass.QInv = ri->baseFilterQInv;
                 ri->lowpass.z1 = ri->lowpass.z2 = 0.f;
                 ri->lowpass.active = (fc < 0.499f);
@@ -383,6 +380,10 @@ static int buildPresetCache(tsf *sf, int layers) {
             }
             for (int k = rg->lokey; k <= rg->hikey && k < 128; k++) {
                 cache->keyRegions[k].count++;
+                if (rg->group && !cache->exclusive[k]) {
+                    cache->exclusive[k] = (uint16_t)rg->group;
+                    cache->hasExclusive = 1;
+                }
                 totalKeyRegEntries++;
                 for (int v = rg->lovel; v <= rg->hivel && v < 128; v++) {
                     keyVelCounts[k][v]++;
@@ -510,6 +511,7 @@ static void setupVoicePool(void) {
     memset(audioEngine.tailLen, 0, sizeof audioEngine.tailLen);
     memset(audioEngine.tailL, 0, sizeof audioEngine.tailL);
     memset(audioEngine.tailR, 0, sizeof audioEngine.tailR);
+    memset(audioEngine.tailSends, 0, sizeof audioEngine.tailSends);
 
     for (int k = 0; k < 128; k++) {
         audioEngine.freeVoiceStack[k] = audioEngine.freeVoiceBuf + (size_t)k * V;

@@ -191,6 +191,8 @@ static void eventWriterAdd(EventWriter *writer, uint32_t tick, int type, int cha
             status = (uint8_t)(0xB0 | channel);
         } else if (type == MIDI_EV_PROGRAM) {
             status = (uint8_t)(0xC0 | channel);
+        } else if (type == MIDI_EV_PRESSURE) {
+            status = (uint8_t)(0xD0 | channel);
         } else {
             status = (uint8_t)(0xE0 | channel);
         }
@@ -201,7 +203,7 @@ static void eventWriterAdd(EventWriter *writer, uint32_t tick, int type, int cha
         if (type == MIDI_EV_CC) {
             *dst++ = (uint8_t)cc;
             *dst++ = (uint8_t)(value & 127);
-        } else if (type == MIDI_EV_PROGRAM) {
+        } else if (type == MIDI_EV_PROGRAM || type == MIDI_EV_PRESSURE) {
             *dst++ = (uint8_t)(value & 127);
         } else {
             *dst++ = (uint8_t)(value & 127);
@@ -277,7 +279,7 @@ static int eventReaderNext(EventReader *reader, uint32_t *tick, int *type, int *
     *channel = status & 15;
     *cc = 0;
 
-    int neededBytes = (kind == 0xC0) ? 1 : 2;
+    int neededBytes = (kind == 0xC0 || kind == 0xD0) ? 1 : 2;
     if (reader->end - reader->ptr < neededBytes) {
         return 0;
     }
@@ -291,6 +293,11 @@ static int eventReaderNext(EventReader *reader, uint32_t *tick, int *type, int *
         break;
     case 0xC0:
         *type = MIDI_EV_PROGRAM;
+        *value = reader->ptr[0];
+        reader->ptr += 1;
+        break;
+    case 0xD0:
+        *type = MIDI_EV_PRESSURE;
         *value = reader->ptr[0];
         reader->ptr += 1;
         break;

@@ -23,7 +23,7 @@
 #endif
 
 #define MAXL 1024         /* Voices/key limit (UI allows 1..1024) */
-#define MAXR 6            /* SoundFont regions sounding at once per key+velocity */
+#define MAXR 10           /* SoundFont regions sounding at once per key+velocity */
 #define IDLE_TARGET 1536u /* ring fill while idle; must exceed device callback size (1024) */
 #define RINGF 16384u      /* output ring frames (power of two, multiple of BLOCK) */
 #define NSTAMP (RINGF / GRAIN)
@@ -82,7 +82,8 @@ typedef struct {
 #define GMAX 16.f /* max gain a merged stack may add (+24 dB) */
 #define GMAX2 (GMAX * GMAX)
 
-#define APLUS_RELEASE_DB_THRESH -60.0 /* released voices end at this gain ... */
+#define APLUS_RELEASE_DB_THRESH -80.0 /* released voices end at this gain ... */
+#define RELEASE_DB_MANY -60.0f /* ... at this one from DENSE_FROM voices on ... */
 #ifndef RELEASE_DB_DENSE
 #define RELEASE_DB_DENSE -45.0f /* ... or up to here in dense, loud passages, see updateDensePrecision */
 #endif
@@ -114,6 +115,9 @@ typedef struct {
 #define VOICES_PER_HELPER 32 /* no more workers are woken than there is work for */
 #define SPLIT_KEYS_BELOW 16  /* with fewer sounding keys, long ones are shared between threads (without per-key DSP) */
 #define MAXWORKITEMS 4096
+#define MAX_CUTS 256         /* per block */
+#define CUT_SCAN 256         /* notes per key and block that are looked at for it; more are a wall of sound anyway */
+#define EXCLUSIVE_RELEASE_SEC 0.315f /* how fast a sound ends when another one of its exclusive class starts (-2000 timecents) */
 #define VOICE_DEAD 0xFFFFFFFFu /* never used as a slot tag */
 #define BANK_KEY_VOICES 24 /* dense passages: voices of keys with at least this many share filters */
 #define INGEST_PAR_VOICES 8192 /* from this many sounding voices on, each key's notes are handled by the thread that renders it, right before that */
@@ -157,6 +161,8 @@ typedef struct {
 typedef struct {
     KeyRegionList keyRegions[128];
     RegionInfo *regionInfos;
+    uint16_t exclusive[128]; /* the exclusive class of each key's sound, 0 = none */
+    uint8_t hasExclusive;
     const RegionInfo **keyRegionBuf;
     float **remainEnergy; /* normalized cumulative remaining energy per chunk, NULL for loops */
     int numRegions;
@@ -164,31 +170,37 @@ typedef struct {
 } PresetCache;
 
 typedef struct {
-    uint16_t bank;
+    uint8_t bankMsb;
+    uint8_t bankLsb;
     uint16_t volume;
     uint16_t expression;
     uint16_t pan;
     uint16_t pitchWheel;
     uint16_t rpn;
     uint16_t dataEntry;
-    uint8_t bankSet;
     uint8_t program;
     uint8_t modWheel;
+    uint8_t pressure;
     uint8_t cutoff;
     uint8_t resonance;
     uint8_t sustain;
     uint8_t sostenuto;
+    uint8_t reverb; /* CC91 and CC93 */
+    uint8_t chorus;
     int presetIndex;
     float gain;
     float gainDB;
     float panOffset;
     float pitchRange;
-    float tuningSemis;
+    float fineTune;   /* semitones */
+    float coarseTune;
     float pitchSemis;
     int dirtyGain;
     int dirtyPan;
+    int dirtySends;
     int dirtyPitch;
     int dirtyFilter;
+    int dirtyVibrato;
     int dirtySustain;
     int dirtySostenuto;
     int allNotesOff;
@@ -335,6 +347,10 @@ static struct {
     ChannelState channels[16];
     int dirtyChannelMask;
 
+    /* Notes of this block that end others of their exclusive class (hi-hats) */
+    struct { long long clock; uint16_t group; uint8_t channel; } cuts[MAX_CUTS];
+    int numCuts;
+
     EventReader eventReader;
     MidiEvent nextMidiEvent;
     int hasNextMidiEvent;
@@ -459,13 +475,14 @@ static struct {
     RenderWorkItem workItems[MAXWORKITEMS];
     int numWorkItems;
     int renderFrames;
-    float accL[MAXWORK + 1][BLOCK];
+    float accL[MAXWORK + 1][3 * TSF_SEND_STRIDE]; /* and what goes to the reverb and the chorus, see tsf_sends */
     float accR[MAXWORK + 1][BLOCK];
     float monoBuf[MAXWORK + 1][BLOCK];
-    float keyBufL[MAXWORK + 1][BLOCK];
+    float keyBufL[MAXWORK + 1][3 * TSF_SEND_STRIDE]; /* like accL */
     float keyBufR[MAXWORK + 1][BLOCK];
     float tailL[MAXWORK + 1][TAIL_MAX];
     float tailR[MAXWORK + 1][TAIL_MAX];
+    float tailSends[MAXWORK + 1][2][TAIL_MAX];
     int tailLen[MAXWORK + 1];
 
     int dense;      /* this block trades precision for speed, see DENSE_FROM */

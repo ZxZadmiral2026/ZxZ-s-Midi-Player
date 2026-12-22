@@ -320,7 +320,7 @@ static void loopRenderKey(int key, struct tsf_lanes *lanes, int frames, float *o
         if (!tsf_lanes_add(&source, lanes, &g->voice, 0, frames, outL, outR)) {
             float mono[BLOCK] = {0};
             tsf_voice_render_mono(&source, &g->voice, mono, frames);
-            mixMonoPanned(mono, outL, outR, frames, g->voice.panFactorLeft, g->voice.panFactorRight);
+            mixMonoPanned(mono, outL, outR, frames, g->voice.panFactorLeft, g->voice.panFactorRight, g->voice.ampenv.sends);
         }
     }
     loopClock[key] += (uint32_t)frames;
@@ -432,7 +432,7 @@ static void loopTryMerge(int key, int voiceIdx, int *budget) {
     int segment = voice->ampenv.segment;
     vl->retryAt = audioEngine.renderSerial + LOOP_RETRY_BLOCKS;
     if (voice->loopStart >= voice->loopEnd || voice->loopEnd >= rg->end || voice->loopStart != rg->loop_start || voice->loopEnd != rg->loop_end ||
-        voice->lowpass.isControlled || rg->modLfoToPitch || rg->modEnvToPitch || rg->vibLfoToPitch || rg->modLfoToVolume || rg->modLfoToFilterFc) {
+        voice->lowpass.isControlled || rg->modLfoToPitch || rg->modEnvToPitch || voice->vibToPitch != 0.f || rg->modLfoToVolume || rg->modLfoToFilterFc) {
         return;
     }
     if (voice->sourceSamplePosition < voice->loopStart) {
@@ -476,7 +476,7 @@ static void loopTryMerge(int key, int voiceIdx, int *budget) {
         if (loopGroupIds[key][i] != id || other->source != rg || other->channel != voice->playingChannel ||
             other->segment != segment || gv->pitchRatio != voice->pitchRatio || gv->ampenv.slope != voice->ampenv.slope ||
             gv->modenv.segment != voice->modenv.segment || gv->lowpass.QInv != voice->lowpass.QInv || gv->panFactorLeft != voice->panFactorLeft ||
-            gv->panFactorRight != voice->panFactorRight || (gain > 0.f && (gv->ampenv.level < 1e-6f || gv->noteGain < 1e-6f))) {
+            gv->panFactorRight != voice->panFactorRight || gv->ampenv.sends != voice->ampenv.sends || (gain > 0.f && (gv->ampenv.level < 1e-6f || gv->noteGain < 1e-6f))) {
             continue;
         }
         int until = gv->modenv.samplesUntilNextSegment < voice->modenv.samplesUntilNextSegment ? gv->modenv.samplesUntilNextSegment

@@ -67,7 +67,7 @@ static void renderVoiceSpan(struct tsf_voice *voice, float *mono, float *outL, f
         int chunk = length > BLOCK ? BLOCK : length;
         memset(temp, 0, (size_t)chunk * sizeof(float));
         tsf_voice_render_mono(audioEngine.soundFont, voice, temp, chunk);
-        mixMonoPanned(temp, outL + start, outR + start, chunk, voice->panFactorLeft, voice->panFactorRight);
+        mixMonoPanned(temp, outL + start, outR + start, chunk, voice->panFactorLeft, voice->panFactorRight, voice->ampenv.sends);
         start += chunk;
         length -= chunk;
     }
@@ -92,6 +92,7 @@ static void applyVoiceRetrig(int workerId, int key, struct tsf_voice *voice, Voi
             float pL = oldVoice.panFactorLeft;
             float pR = oldVoice.panFactorRight;
             float inv = 1.0f / (float)(fade + 1);
+            float reverb = tsf_send_reverb(oldVoice.ampenv.sends), chorus = tsf_send_chorus(oldVoice.ampenv.sends);
 
             int inBlock = blockFrames - curOffset;
             if (inBlock > fade) {
@@ -101,6 +102,8 @@ static void applyVoiceRetrig(int workerId, int key, struct tsf_voice *voice, Voi
                 float sample = temp[i] * (1.0f - (float)(i + 1) * inv);
                 outL[curOffset + i] += sample * pL;
                 outR[curOffset + i] += sample * pR;
+                outL[TSF_SEND_STRIDE + curOffset + i] += sample * reverb;
+                outL[2 * TSF_SEND_STRIDE + curOffset + i] += sample * chorus;
             }
             int spill = fade - inBlock;
             if (spill > 0) {
@@ -110,6 +113,8 @@ static void applyVoiceRetrig(int workerId, int key, struct tsf_voice *voice, Voi
                     float sample = temp[inBlock + i] * (1.0f - (float)(inBlock + i + 1) * inv);
                     tL[i] += sample * pL;
                     tR[i] += sample * pR;
+                    audioEngine.tailSends[workerId][0][i] += sample * reverb;
+                    audioEngine.tailSends[workerId][1][i] += sample * chorus;
                 }
                 if (spill > audioEngine.tailLen[workerId]) {
                     audioEngine.tailLen[workerId] = spill;
@@ -127,7 +132,7 @@ static void applyVoiceRetrig(int workerId, int key, struct tsf_voice *voice, Voi
 
 static void renderVoiceWithEvents(int workerId, int key, struct tsf_voice *voice, VoiceTiming *vt,
                                   const NoteKick *keyKicks, float *mono, float *outL, float *outR,
-                                  int blockFrames, float curPanL, float curPanR) {
+                                  int blockFrames, float curPanL, float curPanR, uint16_t curSends) {
     int cur = vt->startOffset;
     int stopOff = vt->stopOffset;
     int kickIdx = 0;
@@ -138,7 +143,7 @@ static void renderVoiceWithEvents(int workerId, int key, struct tsf_voice *voice
 
     const NoteKick *kicks = keyKicks + vt->kickFirst;
     const PendingRetrig *retrigBuf = audioEngine.retrigs[key];
-    int useStereo = (voice->panFactorLeft != curPanL || voice->panFactorRight != curPanR);
+    int useStereo = (voice->panFactorLeft != curPanL || voice->panFactorRight != curPanR || voice->ampenv.sends != curSends);
 
     vt->fresh = 0;
     vt->startOffset = 0;
@@ -209,7 +214,7 @@ static void renderVoiceWithEvents(int workerId, int key, struct tsf_voice *voice
 
         if (kind == 3) {
             applyVoiceRetrig(workerId, key, voice, vt, &retrigBuf[retrigIdx], outL, outR, cur, blockFrames);
-            useStereo = (voice->panFactorLeft != curPanL || voice->panFactorRight != curPanR);
+            useStereo = (voice->panFactorLeft != curPanL || voice->panFactorRight != curPanR || voice->ampenv.sends != curSends);
             retrigIdx = retrigBuf[retrigIdx].nextIndex;
             if (stopOff >= 0 && stopOff <= nextEventOff) {
                 stopOff = -1;
@@ -486,7 +491,7 @@ TSF_AVX2_FN static int renderSteadyVoices(int key, struct tsf_lanes *lanes, cons
         int vi = first + activeList[j];
         if (audioEngine.voiceLoop[vi].group < 0) { /* otherwise its group is rendered instead */
             struct tsf_voice *voice = &audioEngine.soundFont->voices[vi];
-            if (!voiceIsUneventful(&audioEngine.voiceTiming[vi]) || voice->playingPreset == -1) {
+            if (!voiceIsUneventful(&audioEngine.voiceTiming[vi]) || voice->playingPreset == -1 || voice->vibToPitch != 0.f) {
                 rest[numRest++] = activeList[j];
             } else {
                 pending[numPending] = activeList[j];
@@ -567,12 +572,13 @@ static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR)
         float *dstR = useKeyDsp ? audioEngine.keyBufR[workerId] : outR;
         if (useKeyDsp) {
             tsf_lanes_flush(lanes, outL, outR); /* lanes left over from keys that mix straight into the output */
-            memset(dstL, 0, (size_t)frames * sizeof(float));
+            memset(dstL, 0, sizeof audioEngine.keyBufL[workerId]);
             memset(dstR, 0, (size_t)frames * sizeof(float));
         }
 
         float curPanL = -1.f;
         float curPanR = -1.f;
+        uint16_t curSends = 0;
         int monoDirty = 0;
 
         /* A key split between threads does not collect for its bank, but the first part lets it ring out. */
@@ -616,7 +622,7 @@ static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR)
             }
             VoiceTiming *vt = &audioEngine.voiceTiming[vi];
             if (vt->startOffset >= frames && vt->retrigHead < 0) { /* starts in a later block: only moves its offsets */
-                renderVoiceWithEvents(workerId, key, voice, vt, keyKicks, mono, dstL, dstR, frames, curPanL, curPanR);
+                renderVoiceWithEvents(workerId, key, voice, vt, keyKicks, mono, dstL, dstR, frames, curPanL, curPanR, curSends);
                 continue;
             }
             if (renderVoiceInLanes(key, vi, lanes, frames, dstL, dstR, &loopBudget)) {
@@ -624,17 +630,18 @@ static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR)
             }
             float pL = voice->panFactorLeft;
             float pR = voice->panFactorRight;
-            if (monoDirty && (pL != curPanL || pR != curPanR)) {
-                mixMonoPanned(mono, dstL, dstR, frames, curPanL, curPanR);
+            if (monoDirty && (pL != curPanL || pR != curPanR || voice->ampenv.sends != curSends)) {
+                mixMonoPanned(mono, dstL, dstR, frames, curPanL, curPanR, curSends);
                 monoDirty = 0;
             }
             if (!monoDirty) {
                 memset(mono, 0, (size_t)frames * sizeof(float));
                 curPanL = pL;
                 curPanR = pR;
+                curSends = voice->ampenv.sends;
                 monoDirty = 1;
             }
-            renderVoiceWithEvents(workerId, key, voice, vt, keyKicks, mono, dstL, dstR, frames, curPanL, curPanR);
+            renderVoiceWithEvents(workerId, key, voice, vt, keyKicks, mono, dstL, dstR, frames, curPanL, curPanR, curSends);
             syncVoiceOwner(vi);
         }
 
@@ -642,11 +649,14 @@ static int renderWorkerKeys(int workerId, int workIdx, float *outL, float *outR)
             tsf_bank_end(lanes, bank, dstL, dstR);
         }
         if (monoDirty) {
-            mixMonoPanned(mono, dstL, dstR, frames, curPanL, curPanR);
+            mixMonoPanned(mono, dstL, dstR, frames, curPanL, curPanR, curSends);
         }
         if (useKeyDsp) {
             tsf_lanes_flush(lanes, dstL, dstR);
             applyKeyCoalesceDsp(key, dstL, dstR, outL, outR, frames);
+            for (int i = TSF_SEND_STRIDE; i < 3 * TSF_SEND_STRIDE; i++) { /* the effects get the sound without that */
+                outL[i] += dstL[i];
+            }
         }
     }
     tsf_lanes_flush(lanes, outL, outR);
@@ -672,7 +682,7 @@ static int audioWorkerThread(void *arg) {
         } else if (ticket & WORK_STAMP) {
             numDone = stampOutputJobs(workerId, workIdx);
         } else {
-            memset(audioEngine.accL[workerId], 0, (size_t)audioEngine.renderFrames * sizeof(float));
+            memset(audioEngine.accL[workerId], 0, sizeof audioEngine.accL[workerId]);
             memset(audioEngine.accR[workerId], 0, (size_t)audioEngine.renderFrames * sizeof(float));
             numDone = renderWorkerKeys(workerId, workIdx, audioEngine.accL[workerId], audioEngine.accR[workerId]);
             audioEngine.workerMixed[workerId] = 1;
@@ -694,6 +704,12 @@ static void drainSpilledCrossfadeTails(int frames) {
         for (int i = 0; i < take; i++) {
             audioEngine.accL[0][i] += audioEngine.tailL[t][i];
             audioEngine.accR[0][i] += audioEngine.tailR[t][i];
+            audioEngine.accL[0][TSF_SEND_STRIDE + i] += audioEngine.tailSends[t][0][i];
+            audioEngine.accL[0][2 * TSF_SEND_STRIDE + i] += audioEngine.tailSends[t][1][i];
+        }
+        for (int e = 0; e < 2; e++) {
+            memmove(audioEngine.tailSends[t][e], audioEngine.tailSends[t][e] + take, (size_t)(len - take) * sizeof(float));
+            memset(audioEngine.tailSends[t][e] + len - take, 0, (size_t)take * sizeof(float));
         }
         int remain = len - take;
         if (remain > 0) {
@@ -716,6 +732,9 @@ static void drainSpilledCrossfadeTails(int frames) {
 static void updateDensePrecision(int totalVoices) {
     float floorDb = (float)APLUS_RELEASE_DB_THRESH;
     audioEngine.dense = totalVoices > DENSE_FROM;
+    if (audioEngine.dense) {
+        floorDb = RELEASE_DB_MANY;
+    }
     tsf_lanesCents = audioEngine.dense ? DENSE_FILTER_CENTS : 0.f;
     if (audioEngine.dense && audioEngine.mixLevel > 0.f) {
         float density = log2f(totalVoices / DENSE_FROM) / log2f(DENSE_FULL / DENSE_FROM);
@@ -803,7 +822,7 @@ static void renderAllVoices(float *outStereo, int frames) {
     atomic_store(&audioEngine.statActiveVoices, totalVoices - stamped);
     atomic_store(&audioEngine.statStampedNotes, stamped);
     updateDensePrecision(totalVoices);
-    memset(audioEngine.accL[0], 0, (size_t)frames * sizeof(float));
+    memset(audioEngine.accL[0], 0, sizeof audioEngine.accL[0]);
     memset(audioEngine.accR[0], 0, (size_t)frames * sizeof(float));
     drainSpilledCrossfadeTails(frames);
 
@@ -825,6 +844,9 @@ static void renderAllVoices(float *outStereo, int frames) {
                 audioEngine.accL[0][i] += al[i];
                 audioEngine.accR[0][i] += ar[i];
             }
+            for (int i = TSF_SEND_STRIDE; i < 3 * TSF_SEND_STRIDE; i++) {
+                audioEngine.accL[0][i] += al[i];
+            }
         }
     }
 
@@ -837,6 +859,8 @@ static void renderAllVoices(float *outStereo, int frames) {
         outStereo[i * 2 + 1] = outR[i];
         energy += outL[i] * outL[i] + outR[i] * outR[i];
     }
+    reverbRun(outL + TSF_SEND_STRIDE, outStereo, frames);
+    chorusRun(outL + 2 * TSF_SEND_STRIDE, outStereo, frames);
     float level = sqrtf(energy / (2.f * frames));
     float rise = frames / (0.1f * RATE); /* 100 ms */
     audioEngine.mixLevel = level < audioEngine.mixLevel ? level : audioEngine.mixLevel + (level - audioEngine.mixLevel) * rise;
@@ -922,6 +946,13 @@ static void renderAudioBlock(float *outStereo, int frames) {
         stampStop();
     }
     if (audioEngine.playing && audioEngine.song) {
+        if (effects.applied != effectsEnabled) { /* sounding notes start or stop sending; what is in the reverb rings out */
+            effects.applied = effectsEnabled;
+            for (int ch = 0; ch < 16; ch++) {
+                audioEngine.channels[ch].dirtySends = 1;
+            }
+            audioEngine.dirtyChannelMask |= 0xFFFF;
+        }
         advanceSongBlock(frames);
     } else {
         memset(audioEngine.numKicks, 0, sizeof audioEngine.numKicks);

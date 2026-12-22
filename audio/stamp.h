@@ -26,24 +26,30 @@
 #endif
 #define STAMP_WHEEL 1024       /* blocks ahead for which releases can be planned */
 #ifndef STAMP_EPS
-#define STAMP_EPS 2e-3f        /* parts of a stamp quieter than this are skipped */
+#define STAMP_EPS { 5e-4f, 5e-4f, 1e-3f } /* parts of a stamp's spectra quieter than this are skipped */
+#define STAMP_EPS_SCARCE 2e-3f /* ...when memory is scarce, see STAMP_ROOMY */
 #endif
-#define STAMP_PER_THREAD 6000   /* sounding notes per thread from which on stamps are used: below, voices are faster */
-#define STAMP_FROM 100.f       /* notes of a kind that have to sound at the same time for a stamp to pay */
-#define STAMP_KEEP 50.f        /* ...and for it to stay in use */
+#define STAMP_SOUNDING 4000    /* sounding notes from which on stamps are used: below, voices are faster */
+#define STAMP_FROM 60.f        /* notes of a kind that have to sound at the same time for a stamp to pay */
+#define STAMP_KEEP 30.f        /* ...and for it to stay in use */
 #define STAMP_MAX_SEC 4.f      /* longer notes are left to voices */
 #define STAMP_MAX_RELEASE 4.f  /* and so are sounds that ring longer after it */
 #define STAMP_MB 256           /* memory for stamps and the notes on them; beyond, notes are left to voices. APLUS_STAMP_MB sets another limit */
 #define STAMP_UNUSED_SEC 15    /* sounds not needed for this long are let go of */
 #define STAMP_QUIET 2e-3f      /* released notes end when they have faded this far below the loudest ones */
-#define STAMP_ENV_STEP 32      /* samples between the stored points of a volume envelope */
+#define STAMP_ENV_STEP TSF_RENDER_EFFECTSAMPLEBLOCK /* samples between changes of the volume, counted from the note's start: the same as in voices */
+#define STAMP_SWEEP_CENTS 200.f /* how far a filter moves after release between the note lengths there are stamps for */
+#define STAMP_MIN_GRID 0.03f   /* seconds between such stamps at least */
+#define STAMP_ROOMY 0.4f       /* up to this part of the memory limit; beyond, one stamp does for all note lengths, stamps are less precise and note lists stay small */
+#define STAMP_MIN_ATTACK 0.005f /* ...and in the attack of the filter's envelope */
+#define STAMP_HOLDS -1.f       /* StampSound.releaseSec: the release changes only the volume */
 #define STAMP_KINDS_PER_KEY 96
 #define STAMP_LOOKAHEAD 9.0    /* seconds of MIDI events known in advance */
 #define STAMP_CHANGES 256
 #define STAMP_CLASSES 8        /* sizes of list spectra: eighths of a full one */
-#ifndef STAMP_NOTE_BINS
-#define STAMP_NOTE_BINS 32     /* a list becomes a spectrum when it has more notes than one for this many bins */
-#endif
+#define STAMP_NOTE_BINS 1024   /* a list becomes a spectrum when it has more notes than one for this many bins: that is faster, but takes memory */
+#define STAMP_NOTE_BINS_SCARCE 32
+#define STAMP_FINE 4           /* groups of 8 bins less than this many halvings below the loudest are stored in 12 bits */
 #define STAMP_FREE 8           /* unused ones of each size kept per thread */
 #define STAMP_AVX __attribute__((target("avx2,fma,f16c")))
 
@@ -52,10 +58,13 @@ static const int stampEvery[STAMP_TIERS] = { 1, 4, 16 };
 static const int stampLo[STAMP_TIERS] = { 0, 4 * STAMP_N, STAMP_TOP };
 static const int stampHi[STAMP_TIERS] = { 4 * STAMP_N, STAMP_TOP, 1 << 30 };
 static const int stampFirst[STAMP_TIERS] = { 0, 1, 1 };
+static const float stampEps[STAMP_TIERS] = STAMP_EPS;
 
 typedef struct {
     const uint8_t *shift;     /* for every 8 bins: how far below `scale` they are, in halvings */
-    const signed char *bin;   /* 8 real and 8 imaginary parts in turn */
+    const uint8_t *bin;       /* 8 real and 8 imaginary parts in turn, 12 bits each in loud groups, 8 bits in others */
+    int fine;                 /* groups shifted by less than this are the loud ones */
+    int bytes;                /* of shift and bin */
     float scale;
     int bins[STAMP_LEVELS];
 } StampPart;
@@ -65,15 +74,18 @@ typedef struct StampSound {
     int key;
     const RegionInfo *region;
     double pitch;
-    float maxSec;
+    float minSec, maxSec; /* lengths of the notes it is for */
+    float releaseSec; /* the released sound is that of a note this long: exact for all lengths unless the release moves the filter, see stampReleaseGrid */
     atomic_int ready;
+    int precise;
     float fade;                     /* release: exponent per sample */
-    float fadeSlice[STAMP_TIERS], fadeSample[9]; /* over a slice, over 0..8 samples */
+    float fadeSlice[STAMP_TIERS];   /* over a slice */
     int releaseSamples, parts[STAMP_TIERS], heldBins[STAMP_TIERS], releasedBins[STAMP_TIERS];
     long bytes;
-    signed char *wave; uint8_t *waveShift; /* per 8 samples: how far below waveScale, in halvings */
-                      /* the held sound without its volume envelope, and the envelope, for the direct parts */
+    short *wave, *releasedWave; /* for the direct parts: the held sound without its volume envelope; what follows a release at releasedFrom, NULL if that is the same */
+    int releasedFrom;
     float waveScale;
+    int loudestAt; /* when its envelope is at its highest */
     uint16_t *env; int waveLen; /* 65535: full volume; samples in wave, silence after them */
     void *memory; size_t memoryBytes; /* one block for all of it */
     StampPart *held[STAMP_TIERS], *released[STAMP_TIERS];
@@ -96,14 +108,15 @@ typedef struct StampKind {
     StampSound *sound;
     int pan, phase, live, sounding, lastUsed, numEvents;
     float panL, panR, loudest;
+    uint16_t sends; float reverb, chorus;
     StampSlot *slots[STAMP_TIERS];
     int wheel[STAMP_WHEEL];
 } StampKind;
 
-typedef struct { StampKind *kind; int offset, length; float amp; } StampNote;
-typedef struct { int next, start, length; union { int impulse, done; }; float amp; uint8_t tier, edge, move; } StampEvent;
+typedef struct { StampKind *kind; int offset, length; float amp; uint8_t fraction; } StampNote; /* starts `fraction` eighths of a sample after offset */
+typedef struct { int next, start, length; union { int impulse, done; }; float amp; uint8_t tier, edge, move, fraction; } StampEvent;
 
-typedef struct { int next; uint16_t pos, amp; /* 16 bit float */ } StampImpulse;
+typedef struct { int next; uint16_t pos /* in eighths of a sample */, amp; /* 16 bit float */ } StampImpulse;
 
 typedef struct {
     StampKind *kinds;
@@ -115,8 +128,8 @@ typedef struct {
 } StampKey;
 
 typedef struct { /* per thread */
-    float *ringL, *ringR, *spec[STAMP_TIERS][4], *re, *im, *fftIn;
-    int top[STAMP_TIERS];
+    float *ringL, *ringR, *ringSends[2], *spec[STAMP_TIERS][8] /* left, right, reverb and chorus: real and imaginary parts */, *re, *im, *fftIn;
+    int top[STAMP_TIERS], topSends[STAMP_TIERS];
     float *fftWork;
     float *tmpRe, *tmpIm;
     uint16_t *freeSpec[STAMP_TIERS][STAMP_CLASSES + 1][STAMP_FREE];
@@ -124,14 +137,14 @@ typedef struct { /* per thread */
 } StampWorker;
 
 static struct {
-    int available, full, stopping, frames, idleBlocks;
+    int available, full, roomy, stopping, frames, idleBlocks;
     atomic_int active; /* some notes are sounding */
     int block;
     atomic_int nextPhase;
     StampKey keys[128];
     StampWorker workers[MAXWORK + 1];
-    float *ring[STAMP_TIERS][2];
-    float tail[2][STAMP_N]; int tailLeft;
+    float *ring[STAMP_TIERS][4];
+    float tail[4][STAMP_N]; int tailLeft;
     StampFft fft[STAMP_TIERS];
     /* background thread */
     SDL_Thread *builder; SDL_mutex *lock; SDL_cond *wake, *idle;
@@ -156,10 +169,9 @@ static float *stampAlloc(size_t floats) {
 /* Seconds a sound can still be heard after its release: a recording without a loop ends by itself, whatever its release time says */
 static float stampRingOut(const RegionInfo *region, int key, double pitch) {
     const struct tsf_region *rg = region->region;
-    float release = 0.625f * (rg->ampenv.release <= 0 ? TSF_FASTRELEASETIME : rg->ampenv.release); /* down to -50 dB */
+    float release = (50.f / TSF_ENVELOPE_DB) * (rg->ampenv.release <= 0 ? TSF_FASTRELEASETIME : rg->ampenv.release); /* down to -50 dB */
     if (region->isLooped || release < 0.25f) return release;
-    double note = key + rg->transpose + rg->tune / 100.0;
-    double cents = (rg->pitch_keycenter + (note - rg->pitch_keycenter) * (rg->pitch_keytrack / 100.0)) * 100.0 + pitch * 100.0;
+    double cents = tsf_region_cents(rg, key) + pitch * 100.0;
     float length = (float)((rg->end - rg->offset) / (tsf_timecents2Secsd(cents) * region->pitchOutputFactor) / RATE);
     return length < release ? length : release;
 }
@@ -173,7 +185,7 @@ STAMP_AVX static void stampToHalf(uint16_t *dst, const float *src, int n, float 
 }
 
 /* faded: how far the sound has faded at least whenever this part is played */
-static int stampMakePart(StampWorker *w, int tier, StampPart *part, const float *x, float *peak, float faded, long *bytes) {
+static int stampMakePart(StampWorker *w, int tier, StampPart *part, const float *x, float *peak, float faded, int precise, long *bytes) {
     int size = stampSize[tier], n = size + 1;
     float *re = w->re, *im = w->im, biggest = 0.f;
     memset(re, 0, (n + 15) * sizeof(float));
@@ -186,7 +198,7 @@ static int stampMakePart(StampWorker *w, int tier, StampPart *part, const float 
     }
     biggest = sqrtf(biggest);
     if (biggest / size > *peak) *peak = biggest / size;
-    float limit = STAMP_EPS * *peak * size / faded;
+    float limit = (precise ? stampEps[tier] : STAMP_EPS_SCARCE) * *peak * size / sqrtf(faded);
     for (int level = 0; level < STAMP_LEVELS; level++, limit *= 10.f) {
         int b = n;
         while (b && mag[b - 1] <= limit * limit) b--;
@@ -194,26 +206,43 @@ static int stampMakePart(StampWorker *w, int tier, StampPart *part, const float 
     }
     int b = part->bins[0];
     if (!b) return 0;
-    part->scale = biggest / 127.f;
-    uint8_t *shift = malloc(b / 8 * 17);
+    part->fine = precise ? STAMP_FINE : 0;
+    part->scale = biggest / 32752.f; /* they are unpacked as 16 bit numbers */
+    uint8_t *shift = calloc(b / 8, 25), *bin = shift + b / 8;
     if (!shift) abort();
-    signed char *bin = (signed char *)shift + b / 8;
     for (int i = 0; i < b; i += 8) {
         float most = 0.f;
         for (int j = i; j < i + 8; j++) most = fmaxf(most, fmaxf(fabsf(re[j]), fabsf(im[j])));
         int e = most > 0.f ? (int)floorf(log2f(biggest / most)) : 60;
         e = e < 0 ? 0 : e > 60 ? 60 : e;
-        float scale = 127.f / biggest * ldexpf(1.f, e);
         shift[i / 8] = (uint8_t)e;
-        for (int j = 0; j < 8; j++) {
-            bin[i * 2 + j] = (signed char)lrintf(re[i + j] * scale);
-            bin[i * 2 + 8 + j] = (signed char)lrintf(im[i + j] * scale);
+        int fine = e < part->fine;
+        float scale = (fine ? 2047.f : 32752.f / 256.f) / biggest * ldexpf(1.f, e);
+        for (int j = 0; j < 16; j++) {
+            int v = (int)lrintf((j < 8 ? re[i + j] : im[i + j - 8]) * scale);
+            if (!fine) {
+                *bin++ = (uint8_t)(v > 127 ? 127 : v < -127 ? -127 : v);
+            } else if (j & 1) {
+                bin[1] |= (uint8_t)((v & 15) << 4);
+                bin[2] = (uint8_t)(v >> 4);
+                bin += 3;
+            } else {
+                bin[0] = (uint8_t)v;
+                bin[1] = (uint8_t)(v >> 8 & 15);
+            }
         }
     }
+    part->bin = shift + b / 8;
+    part->bytes = (int)(bin - shift);
+    *bytes += part->bytes;
     part->shift = shift;
-    part->bin = bin;
-    *bytes += b / 8 * 17;
     return b;
+}
+
+static void stampRenderVoice(tsf *sf, struct tsf_voice *voice, float *out, int from, int to) {
+    for (int i = from; i < to && voice->playingPreset != -1; i += STAMP_N) {
+        tsf_voice_render_mono(sf, voice, out + i, to - i < STAMP_N ? to - i : STAMP_N);
+    }
 }
 
 static void stampBuild(StampWorker *w, StampSound *s) {
@@ -222,7 +251,7 @@ static void stampBuild(StampWorker *w, StampSound *s) {
     struct tsf_region rg = *orig;
     int held = (int)(s->maxSec * RATE) + STAMP_TOP + 64;
     int total = ((held + (int)(stampRingOut(s->region, s->key, s->pitch) * RATE)) / STAMP_TOP + 1) * STAMP_TOP;
-    float *wave = stampAlloc(total + STAMP_N), *env = stampAlloc(total), *x = stampAlloc(STAMP_TOP);
+    float *wave = stampAlloc(total + STAMP_N), *env = stampAlloc(total), *x = stampAlloc(STAMP_TOP), *released = wave;
 
     /* The sound of a voice held forever, without its volume envelope */
     rg.ampenv = (struct tsf_envelope){ .hold = 1e4f, .sustain = 1.f };
@@ -234,34 +263,42 @@ static void stampBuild(StampWorker *w, StampSound *s) {
     voice.lpFres = TSF_NOT_SOUNDED;
     voice.noteGainDB = s->region->baseGainDB;
     voice.noteGain = tsf_decibelsToGain(voice.noteGainDB);
-    double note = s->key + rg.transpose + rg.tune / 100.0;
-    voice.pitchInputTimecents = (rg.pitch_keycenter + (note - rg.pitch_keycenter) * (rg.pitch_keytrack / 100.0)) * 100.0 + s->pitch * 100.0;
+    voice.pitchInputTimecents = tsf_region_cents(&rg, s->key) + s->pitch * 100.0;
     voice.pitchOutputFactor = s->region->pitchOutputFactor;
     voice.pitchRatio = tsf_timecents2Secsd(voice.pitchInputTimecents) * voice.pitchOutputFactor;
     voice.sourceSamplePosition = rg.offset;
     voice.loopStart = s->region->loopStart;
     voice.loopEnd = s->region->loopEnd;
-    tsf_voice_envelope_setup(&voice.ampenv, &rg.ampenv, s->key, 100, TSF_TRUE, RATE);
-    tsf_voice_envelope_setup(&voice.modenv, &rg.modenv, s->key, 100, TSF_FALSE, RATE);
+    tsf_voice_envelope_setup(&voice.ampenv, &rg.ampenv, s->key, TSF_TRUE, RATE);
+    tsf_voice_envelope_setup(&voice.modenv, &rg.modenv, s->key, TSF_FALSE, RATE);
     voice.lowpass = s->region->lowpass;
     tsf_voice_lfo_setup(&voice.modlfo, rg.delayModLFO, rg.freqModLFO, RATE);
     tsf_voice_lfo_setup(&voice.viblfo, rg.delayVibLFO, rg.freqVibLFO, RATE);
     voice.panFactorLeft = voice.panFactorRight = 1.f;
-    for (int i = 0; i < total && voice.playingPreset != -1; i += STAMP_N) {
-        tsf_voice_render_mono(sf, &voice, wave + i, STAMP_N);
+    struct tsf_voice start = voice;
+    stampRenderVoice(sf, &voice, wave, 0, total);
+    if (s->releaseSec >= 0.f) { /* the same, but with its filter released at that time */
+        released = stampAlloc(total + STAMP_N);
+        s->releasedFrom = (int)(s->releaseSec * RATE);
+        voice = start;
+        stampRenderVoice(sf, &voice, released, 0, s->releasedFrom);
+        if (voice.playingPreset != -1) tsf_voice_envelope_nextsegment(&voice.modenv, TSF_SEGMENT_SUSTAIN, RATE);
+        stampRenderVoice(sf, &voice, released, s->releasedFrom, total);
     }
 
     struct tsf_voice only;
     memset(&only, 0, sizeof only);
     struct tsf_envelope params = orig->ampenv;
     only.region = (struct tsf_region *)orig;
-    tsf_voice_envelope_setup(&only.ampenv, &params, s->key, 100, TSF_TRUE, RATE);
+    tsf_voice_envelope_setup(&only.ampenv, &params, s->key, TSF_TRUE, RATE);
     for (int i = 0; i < total; i++) {
         env[i] = only.ampenv.level;
-        tsf_voice_envelope_process(&only.ampenv, 1, RATE);
+        if ((i + 1) % STAMP_ENV_STEP == 0) tsf_voice_envelope_process(&only.ampenv, STAMP_ENV_STEP, RATE);
     }
 
-    for (int i = 0; i <= 8; i++) s->fadeSample[i] = expf(-s->fade * i);
+    for (int i = 1; i < held; i++) {
+        if (env[i] > env[s->loudestAt]) s->loudestAt = i;
+    }
     float heldPeak = 0.f, releasedPeak = 0.f;
     int lastEnd = (int)(s->maxSec * RATE);
     for (int t = 0; t < STAMP_TIERS; t++) {
@@ -271,66 +308,75 @@ static void stampBuild(StampWorker *w, StampSound *s) {
         s->held[t] = calloc(parts, sizeof(StampPart));
         s->released[t] = calloc(parts, sizeof(StampPart));
         for (int p = stampFirst[t]; p < parts; p++) {
-            const float *from = wave + p * size;
             if (p * size < held) {
-                for (int i = 0; i < size; i++) x[i] = from[i] * env[p * size + i];
-                int bins = stampMakePart(w, t, &s->held[t][p], x, &heldPeak, 1.f, &s->bytes);
+                for (int i = 0; i < size; i++) x[i] = wave[p * size + i] * env[p * size + i];
+                int bins = stampMakePart(w, t, &s->held[t][p], x, &heldPeak, 1.f, s->precise, &s->bytes);
                 if (bins > s->heldBins[t]) s->heldBins[t] = bins;
             }
-            for (int i = 0; i < size; i++) x[i] = from[i] * expf(-s->fade * i);
+            if (p * size < s->minSec * RATE - size / 2 - 1) continue; /* before any release */
+            for (int i = 0; i < size; i++) x[i] = released[p * size + i] * expf(-s->fade * (i / STAMP_ENV_STEP * STAMP_ENV_STEP));
             float faded = p * size > lastEnd ? expf(-s->fade * (p * size - lastEnd)) : 1.f;
-            int bins = faded < STAMP_QUIET ? 0 : stampMakePart(w, t, &s->released[t][p], x, &releasedPeak, faded, &s->bytes);
+            int bins = faded < STAMP_QUIET ? 0 : stampMakePart(w, t, &s->released[t][p], x, &releasedPeak, faded, s->precise, &s->bytes);
             if (bins > s->releasedBins[t]) s->releasedBins[t] = bins;
         }
     }
 
     float peak = 1e-9f;
-    for (int i = 0; i < held; i++) peak = fmaxf(peak, fabsf(wave[i]));
-    s->waveScale = peak / 127.f;
+    for (int i = 0; i < held; i++) peak = fmaxf(peak, fmaxf(fabsf(wave[i]), fabsf(released[i])));
+    s->waveScale = peak / 32767.f;
     int waveLen = held;
-    while (waveLen > 8 && fabsf(wave[waveLen - 1]) * env[waveLen > STAMP_TOP ? waveLen - STAMP_TOP : 0] < 5e-4f * peak) waveLen--;
+    while (waveLen > 8 && fmaxf(fabsf(wave[waveLen - 1]), fabsf(released[waveLen - 1])) * env[waveLen > STAMP_TOP ? waveLen - STAMP_TOP : 0] < 5e-4f * peak) waveLen--;
     s->waveLen = waveLen;
     int points = held / STAMP_ENV_STEP + 2;
-    int groups = waveLen / 8 + 2;
-    size_t waveBytes = (groups * 9 + 63 + 32) & ~(size_t)63, envBytes = (points * sizeof *s->env + 63) & ~(size_t)63;
+    int releasedLen = released != wave && waveLen > s->releasedFrom ? waveLen - s->releasedFrom : 0;
+    size_t waveBytes = ((waveLen + releasedLen) * sizeof(short) + 63) & ~(size_t)63, envBytes = (points * sizeof *s->env + 63) & ~(size_t)63;
     s->memoryBytes = waveBytes + envBytes + s->bytes + 32;
     char *block = s->memory = malloc(s->memoryBytes);
     if (!block) abort();
-    s->wave = (signed char *)block;
-    s->waveShift = (uint8_t *)block + groups * 8;
+    s->wave = (short *)block;
+    if (releasedLen) s->releasedWave = s->wave + waveLen;
     s->env = (uint16_t *)(block + waveBytes);
     block += waveBytes + envBytes;
     for (int t = 0; t < STAMP_TIERS; t++) {
         for (int p = 0; p < 2 * s->parts[t]; p++) {
             StampPart *part = p & 1 ? &s->released[t][p / 2] : &s->held[t][p / 2];
             if (!part->shift) continue;
-            size_t bytes = part->bins[0] / 8 * 17;
+            size_t bytes = (size_t)part->bytes;
             memcpy(block, part->shift, bytes);
             free((void *)part->shift);
             part->shift = (const uint8_t *)block;
-            part->bin = (const signed char *)block + part->bins[0] / 8;
+            part->bin = (const uint8_t *)block + part->bins[0] / 8;
             block += bytes;
         }
     }
-    for (int g = 0; g < groups; g++) {
-        float most = 0.f;
-        for (int i = g * 8; i < g * 8 + 8; i++) most = fmaxf(most, i < total ? fabsf(wave[i]) : 0.f);
-        int e = most > 0.f ? (int)floorf(log2f(peak / most)) : 60;
-        e = e < 0 ? 0 : e > 60 ? 60 : e;
-        s->waveShift[g] = (uint8_t)e;
-        for (int i = g * 8; i < g * 8 + 8; i++) s->wave[i] = i < total ? (signed char)lrintf(fmaxf(-127.f, fminf(127.f, wave[i] / s->waveScale * ldexpf(1.f, e)))) : 0;
-    }
+    for (int i = 0; i < waveLen; i++) s->wave[i] = (short)lrintf(wave[i] / s->waveScale);
+    for (int i = 0; i < releasedLen; i++) s->releasedWave[i] = (short)lrintf(released[s->releasedFrom + i] / s->waveScale);
     for (int i = 0; i < points; i++) s->env[i] = (uint16_t)lrintf(65535.f * fmaxf(0.f, fminf(1.f, env[i * STAMP_ENV_STEP < total ? i * STAMP_ENV_STEP : total - 1])));
     s->bytes = (long)s->memoryBytes;
     atomic_fetch_add(&stamps.bytes, s->bytes);
+    if (released != wave) alignedFree(released);
     alignedFree(wave);
     alignedFree(env);
     alignedFree(x);
 }
 
+static float stampTaps[8][8]; /* per eighth of a sample: 6 point Lagrange, 2 zeros */
+
+static void stampInitTaps(void) {
+    for (int f = 0; f < 8; f++) {
+        for (int i = 0; i < 6; i++) {
+            stampTaps[f][i] = 1.f;
+            for (int j = 0; j < 6; j++) {
+                if (j != i) stampTaps[f][i] *= (f * 0.125f + 2 - j) / (i - j);
+            }
+        }
+    }
+}
+
 static void stampInitWorker(StampWorker *w) {
     w->ringL = stampAlloc(STAMP_RING);
     w->ringR = stampAlloc(STAMP_RING);
+    for (int e = 0; e < 2; e++) w->ringSends[e] = stampAlloc(STAMP_RING);
     w->re = stampAlloc(STAMP_TOP + 32);
     w->im = stampAlloc(STAMP_TOP + 32);
     w->tmpRe = stampAlloc(STAMP_TOP + 32);
@@ -338,7 +384,7 @@ static void stampInitWorker(StampWorker *w) {
     w->fftIn = stampAlloc(2 * STAMP_TOP);
     w->fftWork = stampAlloc(4 * STAMP_TOP + 64);
     for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int e = 0; e < 4; e++) w->spec[t][e] = stampAlloc(stampSize[t] + 16);
+        for (int e = 0; e < 8; e++) w->spec[t][e] = stampAlloc(stampSize[t] + 16);
     }
 }
 
@@ -383,11 +429,12 @@ static void stampInit(void) {
 #if defined(__GLIBC__)
     mallopt(M_MMAP_THRESHOLD, 64 << 10); /* a sound's block goes back to the system when it is freed */
 #endif
+    stampInitTaps();
     for (int i = 0; i <= audioEngine.numWorkers; i++) stampInitWorker(&stamps.workers[i]);
     stampInitWorker(&stamps.buildWorker);
     for (int t = 0; t < STAMP_TIERS; t++) stampFftInit(&stamps.fft[t], 2 * stampSize[t], stampAlloc);
     for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int e = 0; e < 2; e++) stamps.ring[t][e] = stampAlloc(STAMP_RING);
+        for (int e = 0; e < 4; e++) stamps.ring[t][e] = stampAlloc(STAMP_RING);
     }
     stamps.lock = SDL_CreateMutex();
     stamps.wake = SDL_CreateCond();
@@ -450,17 +497,37 @@ STAMP_AVX static int stampAddImpulse(StampKey *k, StampList *list, int pos, floa
     }
     int i = k->freeImpulse;
     k->freeImpulse = k->impulses[i].next;
-    if (!list->listed) list->noteScale = 1.f;
+    if (!list->listed) {
+        list->noteScale = 1.f;
+    } else if (list->noteScale < 0.01f) { /* the notes listed so far have faded: a new one would not fit into 16 bits beside them */
+        for (int j = list->listed; j; j = k->impulses[j].next) k->impulses[j].amp = _cvtss_sh(_cvtsh_ss(k->impulses[j].amp) * list->noteScale, 0);
+        list->noteScale = 1.f;
+    }
     k->impulses[i] = (StampImpulse){ list->listed, (uint16_t)pos, _cvtss_sh(amp / list->noteScale, 0) };
     list->listed = i;
     list->numListed++;
     return i;
 }
 
+/* A note start between two samples, less exact at the borders of the slice. pos: in eighths of a sample. x has room for 8 samples more. */
+STAMP_AVX static inline void stampAddStart(float *x, int size, int pos, float amp) {
+    int i = pos >> 3, f = pos & 7;
+    if (f == 0) {
+        x[i] += amp;
+    } else if (i >= 2 && i < size - 3) {
+        _mm256_storeu_ps(x + i - 2, _mm256_fmadd_ps(_mm256_set1_ps(amp), _mm256_loadu_ps(stampTaps[f]), _mm256_loadu_ps(x + i - 2)));
+    } else if (i < size - 1) {
+        x[i] += amp * (1.f - f * 0.125f);
+        x[i + 1] += amp * (f * 0.125f);
+    } else {
+        x[i] += amp;
+    }
+}
+
 /* Makes the spectrum of a list: in tmpRe and tmpIm (the first `need` bins) if it has few notes, otherwise in list->spec */
 STAMP_AVX static void stampUpdateList(StampWorker *w, StampKey *k, int tier, int bins, int need, float quiet, StampList *list) {
     if (list->spec && !list->listed) return;
-    int size = stampSize[tier], keep = !list->spec && list->numListed * STAMP_NOTE_BINS <= bins;
+    int size = stampSize[tier], keep = !list->spec && list->numListed * (stamps.roomy ? STAMP_NOTE_BINS : STAMP_NOTE_BINS_SCARCE) <= bins;
     int rescale = keep && list->noteScale < 0.01f;
     float gain = list->noteScale;
     memset(w->fftIn, 0, size * sizeof(float));
@@ -468,7 +535,7 @@ STAMP_AVX static void stampUpdateList(StampWorker *w, StampKey *k, int tier, int
         int i = *at;
         StampImpulse *note = &k->impulses[i];
         float amp = _cvtsh_ss(note->amp) * gain;
-        w->fftIn[note->pos] += amp;
+        stampAddStart(w->fftIn, size, note->pos, amp);
         if (keep && fabsf(amp) > quiet) {
             if (rescale) note->amp = _cvtss_sh(amp, 0);
             at = &note->next;
@@ -530,30 +597,13 @@ static inline float stampEnvAt(const StampSound *s, int t) {
     return (p[0] + (p[1] - p[0]) * (t % STAMP_ENV_STEP) * (1.f / STAMP_ENV_STEP)) * (1.f / 65535.f);
 }
 
-STAMP_AVX static void stampAddDirect(float *outL, float *outR, const float *wave, const float *env, float a, float w, const float *fade, float panL, float panR, int n) {
-    float g[8];
-    for (int i = 0; i < 8; i++) g[i] = w * fade[i];
-    __m256 G = _mm256_loadu_ps(g), step = _mm256_set1_ps(fade[8]), A = _mm256_set1_ps(a), L = _mm256_set1_ps(panL), R = _mm256_set1_ps(panR);
-    int i = 0;
-    for (; i + 8 <= n; i += 8) {
-        __m256 s = _mm256_loadu_ps(wave + i);
-        __m256 x = _mm256_mul_ps(s, _mm256_fmadd_ps(A, _mm256_loadu_ps(env + i), G));
-        _mm256_storeu_ps(outL + i, _mm256_fmadd_ps(x, L, _mm256_loadu_ps(outL + i)));
-        _mm256_storeu_ps(outR + i, _mm256_fmadd_ps(x, R, _mm256_loadu_ps(outR + i)));
-        G = _mm256_mul_ps(G, step);
-    }
-    _mm256_storeu_ps(g, G);
-    for (int j = 0; i < n; i++, j++) {
-        float x = wave[i] * (a * env[i] + g[j]);
+/* Adds n samples of a sound that started f of a sample after a whole one, times gain */
+STAMP_AVX static void stampAddDirect(float *restrict outL, float *restrict outR, const short *restrict wave, float f, float gain, float panL, float panR, int n) {
+    float now = gain * (1.f - f), before = gain * f;
+    for (int i = 0; i < n; i++) {
+        float x = wave[i] * now + wave[i - 1] * before;
         outL[i] += x * panL;
         outR[i] += x * panR;
-    }
-}
-
-STAMP_AVX static void stampGetWave(const StampSound *s, int first, int last, float *out) {
-    for (int g = first; g <= last; g++, out += 8) {
-        __m256 scale = _mm256_castsi256_ps(_mm256_set1_epi32((127 - s->waveShift[g]) << 23)); /* 2^-shift */
-        _mm256_storeu_ps(out, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(s->wave + g * 8))))));
     }
 }
 
@@ -576,20 +626,23 @@ static void stampCorrect(StampWorker *w, StampKey *k, StampKind *kind, StampEven
         e.done = upTo - from;
         stampPlan(k, kind, stamps.block + STAMP_SPREAD, e);
     }
-    for (int t = first; t < to;) {
-        int at = (start + t) & (STAMP_RING - 1);
-        int n = to - t < STAMP_RING - at ? to - t : STAMP_RING - at;
-        if (n > 512) n = 512;
-        float env[512 + STAMP_ENV_STEP], *e = env;
-        for (int i = t / STAMP_ENV_STEP, last = (t + n - 1) / STAMP_ENV_STEP; i <= last; i++, e += STAMP_ENV_STEP) {
-            float from = s->env[i] * (1.f / 65535.f), step = (s->env[i + 1] - s->env[i]) * (1.f / 65535.f / STAMP_ENV_STEP);
-            for (int j = 0; j < STAMP_ENV_STEP; j++) e[j] = from + step * j;
+    float fraction = e.fraction * 0.125f;
+    if (first == 0) first = 1; /* what is before the first sample is not stored */
+    for (int t = first, n; t < to; t += n) { /* the volume is the same within each STAMP_ENV_STEP samples of a note */
+        int at = (start + t) & (STAMP_RING - 1), step = t / STAMP_ENV_STEP;
+        n = (step + 1) * STAMP_ENV_STEP - t;
+        if (n > to - t) n = to - t;
+        if (n > STAMP_RING - at) n = STAMP_RING - at;
+        int fadedFrom = step * STAMP_ENV_STEP > length || length > edge ? step * STAMP_ENV_STEP : length;
+        float held = a * s->env[step] * (1.f / 65535.f), released = g * expf(-s->fade * (fadedFrom - from));
+        if (s->releasedWave && t > s->releasedFrom) {
+            stampAddDirect(w->ringL + at, w->ringR + at, s->releasedWave + t - s->releasedFrom, fraction, released * s->waveScale, kind->panL, kind->panR, n);
+            if (kind->sends) stampAddDirect(w->ringSends[0] + at, w->ringSends[1] + at, s->releasedWave + t - s->releasedFrom, fraction, released * s->waveScale, kind->reverb, kind->chorus, n);
+        } else {
+            held += released;
         }
-        float wave[512 + 16];
-        stampGetWave(s, t / 8, (t + n - 1) / 8, wave);
-        stampAddDirect(w->ringL + at, w->ringR + at, wave + t % 8, env + t % STAMP_ENV_STEP, a * s->waveScale, g * expf(-s->fade * (t - from)) * s->waveScale,
-                       s->fadeSample, kind->panL, kind->panR, n);
-        t += n;
+        stampAddDirect(w->ringL + at, w->ringR + at, s->wave + t, fraction, held * s->waveScale, kind->panL, kind->panR, n);
+        if (kind->sends) stampAddDirect(w->ringSends[0] + at, w->ringSends[1] + at, s->wave + t, fraction, held * s->waveScale, kind->reverb, kind->chorus, n);
     }
 }
 
@@ -613,14 +666,14 @@ static void stampPlan(StampKey *k, StampKind *kind, int block, StampEvent e) {
 }
 
 /* The end of a note is known when it starts, so its release is planned at once: in each tier it changes lists at the slice edge nearest to its end. */
-static void stampStartNote(StampWorker *w, StampKey *k, StampKind *kind, int start, int length, float amp) {
+static void stampStartNote(StampWorker *w, StampKey *k, StampKind *kind, int start, int fraction, int length, float amp) {
     const StampSound *s = kind->sound;
     float endAmp = amp * stampEnvAt(s, length);
     kind->live = 1;
-    kind->loudest = fmaxf(kind->loudest, amp);
+    kind->loudest = fmaxf(kind->loudest, length < s->loudestAt ? endAmp : amp * stampEnvAt(s, s->loudestAt));
     for (int t = 0; t < STAMP_TIERS; t++) {
         int size = stampSize[t], shifted = start + (kind->phase % stampEvery[t]) * STAMP_N;
-        int group = shifted / size, pos = shifted % size, first = stampFirst[t], u = first, impulse = 0;
+        int group = shifted / size, pos = shifted % size * 8 + fraction, first = stampFirst[t], u = first, impulse = 0;
         StampSlot *slot = stampSlotAt(kind, t, group);
         if (length >= stampHi[t]) {
             u = 255;
@@ -639,15 +692,15 @@ static void stampStartNote(StampWorker *w, StampKey *k, StampKind *kind, int sta
         if (length > stampLo[t] && length != edge) {
             int when = (start + (length < edge ? length : edge)) / STAMP_N;
             if (when <= stamps.block) {
-                stampCorrect(w, k, kind, (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .edge = u });
+                stampCorrect(w, k, kind, (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = u });
             } else {
-                stampPlan(k, kind, when, (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .edge = u });
+                stampPlan(k, kind, when, (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = u });
             }
         }
         if (u == first) {
             stampAddReleased(k, s, t, slot, pos, endAmp * expf(s->fade * (length - edge)));
         } else if (u < 255) {
-            stampPlan(k, kind, (group + u) * stampEvery[t] - kind->phase % stampEvery[t], (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .edge = u, .move = 1, .impulse = impulse });
+            stampPlan(k, kind, (group + u) * stampEvery[t] - kind->phase % stampEvery[t], (StampEvent){ .start = start, .length = length, .amp = amp, .tier = t, .fraction = (uint8_t)fraction, .edge = u, .move = 1, .impulse = impulse });
         }
     }
 }
@@ -668,7 +721,7 @@ static void stampRunEvents(StampWorker *w, StampKey *k, StampKind *kind) {
             continue;
         }
         float endAmp = e.amp * stampEnvAt(s, e.length);
-        int shifted = e.start + (kind->phase % stampEvery[t]) * STAMP_N, group = shifted / size, pos = shifted % size;
+        int shifted = e.start + (kind->phase % stampEvery[t]) * STAMP_N, group = shifted / size, pos = shifted % size * 8 + e.fraction;
         StampSlot *slot = stampSlotAt(kind, t, group);
         if (slot->held.count) {
             if (--slot->held.count == 0) {
@@ -690,9 +743,19 @@ static inline int stampKeyWeight(int key) {
     return stamps.keys[key].live * 100;
 }
 
+/* 8 numbers of 12 or 8 bits, as 16 bit ones */
+STAMP_AVX static inline __m256 stampGetBins(const uint8_t *p, int fine) {
+    static const int8_t order[2][16] = { { -1, 0, -1, 1, -1, 2, -1, 3, -1, 4, -1, 5, -1, 6, -1, 7 }, { 0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11 } };
+    static const int16_t times[2][8] = { { 1, 1, 1, 1, 1, 1, 1, 1 }, { 16, 1, 16, 1, 16, 1, 16, 1 } };
+    __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)p), _mm_loadu_si128((const __m128i *)order[fine]));
+    x = _mm_and_si128(_mm_mullo_epi16(x, _mm_loadu_si128((const __m128i *)times[fine])), _mm_set1_epi16((short)0xFFF0));
+    return _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(x));
+}
+
 /* list->spec == NULL: the spectrum is in tmpRe and tmpIm */
 STAMP_AVX static void stampMultiply(StampWorker *w, const StampList *list, int bins, const StampPart *part, int n) {
     float *outRe = w->re, *outIm = w->im;
+    const uint8_t *bin = part->bin;
     const uint16_t *xRe = list->spec, *xIm = list->spec + bins;
     __m256 G = _mm256_set1_ps(list->spec ? list->scale * part->scale : part->scale);
     for (int i = 0; i < n; i += 8) {
@@ -701,7 +764,9 @@ STAMP_AVX static void stampMultiply(StampWorker *w, const StampList *list, int b
         __m256 b = xRe ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(xIm + i))) : _mm256_loadu_ps(w->tmpIm + i);
         a = _mm256_mul_ps(g, a);
         b = _mm256_mul_ps(g, b);
-        __m256 c = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(part->bin + i * 2)))), d = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(part->bin + i * 2 + 8))));
+        int fine = part->shift[i / 8] < part->fine, bytes = 8 + 4 * fine;
+        __m256 c = stampGetBins(bin, fine), d = stampGetBins(bin + bytes, fine);
+        bin += 2 * bytes;
         _mm256_storeu_ps(outRe + i, _mm256_fnmadd_ps(b, d, _mm256_fmadd_ps(a, c, _mm256_loadu_ps(outRe + i))));
         _mm256_storeu_ps(outIm + i, _mm256_fmadd_ps(b, c, _mm256_fmadd_ps(a, d, _mm256_loadu_ps(outIm + i))));
     }
@@ -766,6 +831,15 @@ static void stampRunSlices(StampWorker *w, StampKey *k, StampKind *kind) {
         stampAddScaled(w->spec[t][1], w->im, kind->panL, top);
         stampAddScaled(w->spec[t][2], w->re, kind->panR, top);
         stampAddScaled(w->spec[t][3], w->im, kind->panR, top);
+        if (!kind->sends) continue;
+        if (top > w->topSends[t]) {
+            for (int e = 4; e < 8; e++) memset(w->spec[t][e] + w->topSends[t], 0, (top - w->topSends[t]) * sizeof(float));
+            w->topSends[t] = top;
+        }
+        stampAddScaled(w->spec[t][4], w->re, kind->reverb, top);
+        stampAddScaled(w->spec[t][5], w->im, kind->reverb, top);
+        stampAddScaled(w->spec[t][6], w->re, kind->chorus, top);
+        stampAddScaled(w->spec[t][7], w->im, kind->chorus, top);
     }
     kind->live = live || kind->numEvents;
     kind->sounding = sounding;
@@ -782,7 +856,7 @@ static void stampRenderKey(int workerId, int key) {
     for (int i = 0; i < k->numNotes; i++) {
         const StampNote *n = &k->notes[i];
         n->kind->lastUsed = (int)audioEngine.blockSerial;
-        stampStartNote(w, k, n->kind, stamps.block * STAMP_N + n->offset, n->length, n->amp);
+        stampStartNote(w, k, n->kind, stamps.block * STAMP_N + n->offset, n->fraction, n->length, n->amp);
     }
     k->numNotes = 0;
     k->live = 0;
@@ -795,21 +869,22 @@ static void stampRenderKey(int workerId, int key) {
     }
 }
 
-/* One tier and side of the output: adds up the threads' spectra and turns them into sound */
+/* One tier and side (or effect) of the output: adds up the threads' spectra and turns them into sound */
 static int stampOutputJobs(int workerId, int workIdx) {
     int numDone = 0;
     uint64_t ticket;
     StampWorker *w = &stamps.workers[workerId];
     for (; workIdx >= 0; workIdx = claimWork(&ticket), numDone++) {
-        int t = STAMP_TIERS - 1 - workIdx / 2, side = workIdx & 1, size = stampSize[t], any = 0;
+        int t = STAMP_TIERS - 1 - workIdx / 4, side = workIdx & 3, size = stampSize[t], any = 0;
         memset(w->re, 0, (size + 16) * sizeof(float));
         memset(w->im, 0, (size + 16) * sizeof(float));
         for (int i = 0; i <= audioEngine.numWorkers; i++) {
             const StampWorker *from = &stamps.workers[i];
-            if (!from->top[t]) continue;
+            int top = side < 2 ? from->top[t] : from->topSends[t];
+            if (!top) continue;
             any = 1;
-            stampAddScaled(w->re, from->spec[t][side * 2], 1.f, from->top[t]);
-            stampAddScaled(w->im, from->spec[t][side * 2 + 1], 1.f, from->top[t]);
+            stampAddScaled(w->re, from->spec[t][side * 2], 1.f, top);
+            stampAddScaled(w->im, from->spec[t][side * 2 + 1], 1.f, top);
         }
         if (!any) continue;
         stampFftInverse(&stamps.fft[t], w->re, w->im, w->fftIn, w->fftWork);
@@ -845,7 +920,7 @@ static void stampFreeSound(StampSound *s) {
 /* Is there a longer version of the same sound by now? */
 static int stampSuperseded(const StampKey *k, const StampKind *kind) {
     for (const StampKind *other = k->kinds; other != kind; other = other->next) {
-        if (other->sound->region == kind->sound->region && other->sound->pitch == kind->sound->pitch && other->pan == kind->pan && atomic_load(&other->sound->ready)) return 1;
+        if (other->sound->region == kind->sound->region && other->sound->pitch == kind->sound->pitch && other->sound->releaseSec == kind->sound->releaseSec && other->pan == kind->pan && atomic_load(&other->sound->ready)) return 1;
     }
     return 0;
 }
@@ -901,10 +976,12 @@ static void stampForgetNotes(void) {
     for (int i = 0; i <= audioEngine.numWorkers; i++) {
         memset(stamps.workers[i].ringL, 0, STAMP_RING * sizeof(float));
         memset(stamps.workers[i].ringR, 0, STAMP_RING * sizeof(float));
+        for (int e = 0; e < 2; e++) memset(stamps.workers[i].ringSends[e], 0, STAMP_RING * sizeof(float));
         memset(stamps.workers[i].top, 0, sizeof stamps.workers[i].top);
+        memset(stamps.workers[i].topSends, 0, sizeof stamps.workers[i].topSends);
     }
     for (int t = 0; t < STAMP_TIERS; t++) {
-        for (int e = 0; e < 2; e++) memset(stamps.ring[t][e], 0, STAMP_RING * sizeof(float));
+        for (int e = 0; e < 4; e++) memset(stamps.ring[t][e], 0, STAMP_RING * sizeof(float));
     }
     for (int i = 0; i <= audioEngine.numWorkers; i++) {
         StampWorker *w = &stamps.workers[i];
@@ -968,9 +1045,14 @@ static int stampChangesSound(const MidiEvent *ev) {
         stamps.pitch[ch] = ev->value & 0x3FFF;
         return changed;
     }
+    if (ev->type == MIDI_EV_PRESSURE) {
+        int changed = stamps.cc[ch][3] != (ev->value & 127); /* kept in the place of an unused controller */
+        stamps.cc[ch][3] = ev->value & 127;
+        return changed;
+    }
     if (ev->type != MIDI_EV_CC) return 0;
     switch (ev->cc) {
-    case 1: case 7: case 10: case 11: case 39: case 42: case 43: case 64: case 66: case 71: case 74: {
+    case 1: case 7: case 10: case 11: case 39: case 42: case 43: case 64: case 66: case 71: case 74: case 91: case 93: {
         int changed = stamps.cc[ch][ev->cc] != (ev->value & 127);
         stamps.cc[ch][ev->cc] = ev->value & 127;
         return changed;
@@ -999,6 +1081,8 @@ static void stampScanEvents(double nowSec) {
             stamps.cc[ch][7] = (uint8_t)(c->volume >> 7);
             stamps.cc[ch][11] = (uint8_t)(c->expression >> 7);
             stamps.cc[ch][10] = (uint8_t)(c->pan >> 7);
+            stamps.cc[ch][91] = c->reverb;
+            stamps.cc[ch][93] = c->chorus;
             stamps.changeHead[ch] = stamps.changeCount[ch] = 0;
         }
         stamps.scanning = 1;
@@ -1030,22 +1114,45 @@ static void stampScanEvents(double nowSec) {
     }
 }
 
-static StampSound *stampRequest(StampKey *k, int key, const RegionInfo *region, double pitch, float sec) {
+/* The release of the filter's or the pitch's envelope moves them, at another age for every note length. So such sounds get stamps for some note lengths:
+ * this is the one nearest to sec, STAMP_HOLDS if nothing moves (any more). reach: how much shorter or longer the notes for it are. */
+static float stampReleaseLength(const struct tsf_region *rg, float sec, float *reach) {
+    const struct tsf_envelope *env = &rg->modenv;
+    float cents = (float)(abs(rg->modEnvToFilterFc) > abs(rg->modEnvToPitch) ? abs(rg->modEnvToFilterFc) : abs(rg->modEnvToPitch));
+    if (cents < STAMP_SWEEP_CENTS) return STAMP_HOLDS;
+    float opened = env->delay + env->attack;
+    float steady = env->sustain > 0.f || env->keynumToHold || env->keynumToDecay ? 1e9f : opened + env->hold + env->decay;
+    if (sec >= steady) return STAMP_HOLDS;
+    if (sec < opened) {
+        float grid = opened / ceilf(fminf(cents / STAMP_SWEEP_CENTS, opened / STAMP_MIN_ATTACK));
+        *reach = 0.5f * grid;
+        return roundf(sec / grid) * grid;
+    }
+    float grid = fmaxf(STAMP_MIN_GRID, STAMP_SWEEP_CENTS / cents * (env->release <= 0.f ? TSF_FASTRELEASETIME : env->release));
+    *reach = 0.5f * grid;
+    return opened + roundf((sec - opened) / grid) * grid;
+}
+
+static StampSound *stampRequest(StampKey *k, int key, const RegionInfo *region, double pitch, float sec, float releaseSec, float reach) {
     for (StampSound *s = k->sounds; s; s = s->next) {
-        if (s->region == region && s->pitch == pitch && s->maxSec >= sec) return s;
+        if (s->region == region && s->pitch == pitch && s->releaseSec == releaseSec && s->maxSec >= sec) return s;
     }
     if (atomic_load(&stamps.bytes) + atomic_load(&stamps.listBytes) > stamps.maxBytes * 3 / 4) return NULL; /* the rest is for notes */
+    const struct tsf_region *rg = region->region;
     float maxSec = 0.25f;
     while (maxSec < sec) maxSec *= 4.f;
+    if (releaseSec >= 0.f) maxSec = releaseSec + reach + 0.001f;
     StampSound *s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    const struct tsf_region *rg = region->region;
     s->key = key;
     s->region = region;
     s->pitch = pitch;
+    s->precise = stamps.roomy;
     s->maxSec = maxSec;
+    s->minSec = releaseSec >= 0.f ? releaseSec - reach - 0.001f : 0.f;
+    s->releaseSec = releaseSec;
     s->releaseSamples = (int)((rg->ampenv.release <= 0 ? TSF_FASTRELEASETIME : rg->ampenv.release) * RATE);
-    s->fade = 9.226f / s->releaseSamples;
+    s->fade = TSF_ENVELOPE_NEPERS / s->releaseSamples;
     SDL_LockMutex(stamps.lock);
     int queued = stamps.numQueued < 4096;
     if (queued) stamps.queue[stamps.numQueued++] = s;
@@ -1060,26 +1167,29 @@ static StampSound *stampRequest(StampKey *k, int key, const RegionInfo *region, 
     return s;
 }
 
-static StampKind *stampKindFor(StampKey *k, int key, const RegionInfo *region, const ChannelState *ch, float sec, int request) {
+static StampKind *stampKindFor(StampKey *k, int key, const RegionInfo *region, const ChannelState *ch, float sec, float releaseSec, float reach, int request) {
     float pan = region->pan + ch->panOffset;
     int panKey = (int)lrintf((pan < -0.5f ? -0.5f : pan > 0.5f ? 0.5f : pan) * 16384.f);
+    uint16_t sends = channelSends(ch, region->region);
     StampKind *found = NULL;
     for (StampKind *kind = k->kinds; kind; kind = kind->next) {
         const StampSound *s = kind->sound;
-        if (s->region != region || kind->pan != panKey || s->pitch != ch->pitchSemis || s->maxSec < sec) continue;
+        if (s->region != region || kind->pan != panKey || kind->sends != sends || s->pitch != ch->pitchSemis || s->releaseSec != releaseSec || s->maxSec < sec) continue;
         if (atomic_load(&kind->sound->ready)) return kind; /* the longest one, they are added in front */
         if (!found) found = kind;
     }
     if (found) return found;
     if (!request || k->numKinds >= STAMP_KINDS_PER_KEY) return NULL;
-    StampSound *s = stampRequest(k, key, region, ch->pitchSemis, sec);
+    StampSound *s = stampRequest(k, key, region, ch->pitchSemis, sec, releaseSec, reach);
     StampKind *kind = s ? calloc(1, sizeof *kind) : NULL;
     if (!kind) return NULL;
     kind->sound = s;
     kind->pan = panKey;
+    kind->sends = sends;
+    kind->reverb = tsf_send_reverb(sends);
+    kind->chorus = tsf_send_chorus(sends);
     kind->lastUsed = (int)audioEngine.blockSerial;
-    kind->panL = sqrtf(0.5f - panKey / 16384.f);
-    kind->panR = sqrtf(0.5f + panKey / 16384.f);
+    tsf_pan_factors(panKey / 16384.f, &kind->panL, &kind->panR);
     kind->phase = atomic_fetch_add(&stamps.nextPhase, 1) & 0xFFFF;
     kind->next = k->kinds;
     k->kinds = kind;
@@ -1087,29 +1197,32 @@ static StampKind *stampKindFor(StampKey *k, int key, const RegionInfo *region, c
     return kind;
 }
 
-/* How many notes like this one start per block, per key and channel: decides whether a stamp pays */
-static struct { float rate; int block; } stampRates[128][16];
+/* How many notes for the same stamp start per block, per key, channel and length: decides whether a stamp pays */
+static struct { float rate; int block; } stampRates[128][16][16];
 
 /* Takes the note if stamps can and should play it. Runs on the thread that handles the key. */
-static int stampTakeNote(int key, int channelIdx, float amp, float endSec, int delaySamples, double advanceSamples, const RegionInfo *const *match, int need) {
+static int stampTakeNote(int key, int channelIdx, int velocity, float gain, float endSec, int delaySamples, double advanceSamples, const RegionInfo *const *match, int need) {
     if (!stamps.frames || stamps.full) return 0;
     const ChannelState *ch = &audioEngine.channels[channelIdx];
     double speed = audioEngine.blockSpeed, startSec = audioEngine.blockStartPos + delaySamples * speed / RATE;
     float sec = (float)((endSec - startSec) / speed);
-    if (sec > STAMP_MAX_SEC || advanceSamples >= 1.0 || ch->sustain || ch->sostenuto || ch->modWheel || ch->cutoff != 64 || ch->resonance != 64) return 0;
+    if (sec > STAMP_MAX_SEC || advanceSamples > 1.5 || ch->sustain || ch->sostenuto || ch->modWheel || ch->pressure || ch->cutoff != 64 || ch->resonance != 64) return 0;
     if (sec < 1.f / RATE) sec = 1.f / RATE;
 
     float release = 0.f;
     for (int i = 0; i < need; i++) {
         float ring = stampRingOut(match[i], key, ch->pitchSemis);
-        if (match[i]->region->loop_mode == TSF_LOOPMODE_SUSTAIN || ring > STAMP_MAX_RELEASE) return 0;
+        if (match[i]->region->loop_mode == TSF_LOOPMODE_SUSTAIN || match[i]->region->group || ring > STAMP_MAX_RELEASE) return 0;
         if (ring > release) release = ring;
     }
-    int block = (int)audioEngine.blockSerial, age = block - stampRates[key][channelIdx].block;
-    float *rate = &stampRates[key][channelIdx].rate;
+    float reach = 0.f, releaseSec = stamps.roomy ? stampReleaseLength(match[0]->region, sec, &reach) : STAMP_HOLDS;
+    int lengths = releaseSec >= 0.f ? 3 + (int)(releaseSec * 1000.f) % 13 : (sec > 0.25f) + (sec > 1.f); /* the ones that share a stamp */
+    lengths = (lengths + 5 * match[0]->regionIndex) & 15; /* and other velocities may have another sound */
+    int block = (int)audioEngine.blockSerial, age = block - stampRates[key][channelIdx][lengths].block;
+    float *rate = &stampRates[key][channelIdx][lengths].rate;
     if (age) {
         *rate = age > 0 && age < 100 ? *rate * powf(0.8f, (float)age) : 0.f;
-        stampRates[key][channelIdx].block = block;
+        stampRates[key][channelIdx][lengths].block = block;
     }
     *rate += 0.2f;
     float pile = *rate * (sec + 0.6f * release) * RATE / BLOCK;
@@ -1122,16 +1235,13 @@ static int stampTakeNote(int key, int channelIdx, float amp, float endSec, int d
     StampKind *kinds[MAXR];
     int ready = 1;
     for (int i = 0; i < need; i++) {
-        kinds[i] = stampKindFor(k, key, match[i], ch, sec, pile >= STAMP_FROM);
-        if (!kinds[i] || !atomic_load(&kinds[i]->sound->ready)) {
-            ready = 0;
-        } else if (pile < STAMP_FROM && !kinds[i]->live) {
-            ready = 0;
-        }
+        if (i) releaseSec = stamps.roomy ? stampReleaseLength(match[i]->region, sec, &reach) : STAMP_HOLDS;
+        kinds[i] = stampKindFor(k, key, match[i], ch, sec, releaseSec, reach, pile >= STAMP_FROM);
+        if (!kinds[i] || !atomic_load(&kinds[i]->sound->ready) || (pile < STAMP_FROM && !kinds[i]->live)) ready = 0;
     }
     if (!ready) return 0;
-    if (advanceSamples > 0.5 && delaySamples > 0) delaySamples--;
-    int length = (int)(sec * RATE);
+    int length = (int)(sec * RATE + 0.5f), eighths = delaySamples * 8 - (int)(advanceSamples * 8.0 + 0.5); /* voices start on the next sample, but that far into the sound */
+    if (eighths < 0) eighths = 0;
     atomic_store(&stamps.active, 1);
     for (int i = 0; i < need; i++) {
         StampKind *kind = kinds[i];
@@ -1146,7 +1256,7 @@ static int stampTakeNote(int key, int channelIdx, float amp, float endSec, int d
             k->notes = realloc(k->notes, k->capNotes * sizeof *k->notes);
             if (!k->notes) abort();
         }
-        k->notes[k->numNotes++] = (StampNote){ kind, delaySamples, length, amp };
+        k->notes[k->numNotes++] = (StampNote){ kind, eighths >> 3, length, gain * tsf_decibelsToGain(tsf_velocity_dB(match[i]->region, velocity)), (uint8_t)(eighths & 7) };
     }
     return 1;
 }
@@ -1154,9 +1264,11 @@ static int stampTakeNote(int key, int channelIdx, float amp, float endSec, int d
 /* Before the notes of a block: may stamps take some? */
 static void stampBeginBlock(int frames, int sounding) {
     int usable = stamps.available && stampsEnabled && !stamps.stopping && frames == STAMP_N && !audioEngine.soundFont->floatSamples;
-    stamps.frames = usable && (sounding > STAMP_PER_THREAD * (audioEngine.numWorkers + 1)) ? frames : 0;
+    stamps.frames = usable && sounding > STAMP_SOUNDING ? frames : 0;
     if (stamps.available) stampFreeUnused((int)(audioEngine.blockSerial & 127));
-    stamps.full = atomic_load(&stamps.bytes) + atomic_load(&stamps.listBytes) > stamps.maxBytes;
+    long long used = atomic_load(&stamps.bytes) + atomic_load(&stamps.listBytes);
+    stamps.full = used > stamps.maxBytes;
+    stamps.roomy = used < stamps.maxBytes * STAMP_ROOMY;
     if (stamps.frames) {
         stampScanEvents(audioEngine.blockStartPos);
     } else {
@@ -1173,13 +1285,13 @@ static int stampSounding(void) {
 /* After the keys: the stamps' output of this block */
 static void stampFinishBlock(float *outL, float *outR, int frames) {
     if (stamps.active) {
-        publishWork(WORK_STAMP, 2 * STAMP_TIERS, 2 * STAMP_TIERS - 1);
+        publishWork(WORK_STAMP, 4 * STAMP_TIERS, 4 * STAMP_TIERS - 1);
         uint64_t ticket;
         int numDone = stampOutputJobs(0, claimWork(&ticket));
         if (!reportWork(ticket, numDone)) {
             SDL_SemWait(audioEngine.workerDone);
         }
-        float mix[2][STAMP_N] = { { 0 } };
+        float mix[4][STAMP_N] = { { 0 } };
         int at = (stamps.block * STAMP_N) & (STAMP_RING - 1), live = 0;
         for (int i = 0; i <= audioEngine.numWorkers; i++) {
             StampWorker *w = &stamps.workers[i];
@@ -1187,10 +1299,15 @@ static void stampFinishBlock(float *outL, float *outR, int frames) {
             stampAddScaled(mix[1], w->ringR + at, 1.f, STAMP_N);
             memset(w->ringL + at, 0, STAMP_N * sizeof(float));
             memset(w->ringR + at, 0, STAMP_N * sizeof(float));
+            for (int e = 0; e < 2; e++) {
+                stampAddScaled(mix[2 + e], w->ringSends[e] + at, 1.f, STAMP_N);
+                memset(w->ringSends[e] + at, 0, STAMP_N * sizeof(float));
+            }
             memset(w->top, 0, sizeof w->top);
+            memset(w->topSends, 0, sizeof w->topSends);
         }
         for (int t = 0; t < STAMP_TIERS; t++) {
-            for (int e = 0; e < 2; e++) {
+            for (int e = 0; e < 4; e++) {
                 stampAddScaled(mix[e], stamps.ring[t][e] + at, 1.f, STAMP_N);
                 memset(stamps.ring[t][e] + at, 0, STAMP_N * sizeof(float));
             }
@@ -1199,14 +1316,14 @@ static void stampFinishBlock(float *outL, float *outR, int frames) {
         if (stamps.stopping) {
             for (int i = 0; i < STAMP_N; i++) {
                 float fade = 1.f - (i + 1) / (float)STAMP_N;
-                stamps.tail[0][i] = mix[0][i] * fade;
-                stamps.tail[1][i] = mix[1][i] * fade;
+                for (int e = 0; e < 4; e++) stamps.tail[e][i] = mix[e][i] * fade;
             }
             stamps.tailLeft = STAMP_N;
             stampForgetNotes();
         } else {
             stampAddScaled(outL, mix[0], 1.f, STAMP_N);
             stampAddScaled(outR, mix[1], 1.f, STAMP_N);
+            for (int e = 0; e < 2; e++) stampAddScaled(outL + (e + 1) * TSF_SEND_STRIDE, mix[2 + e], 1.f, STAMP_N);
             stamps.block++;
             stamps.idleBlocks = live ? 0 : stamps.idleBlocks + 1;
             if (stamps.idleBlocks > STAMP_RING / STAMP_N) stampForgetNotes(); /* all has been played */
@@ -1217,6 +1334,7 @@ static void stampFinishBlock(float *outL, float *outR, int frames) {
         int n = stamps.tailLeft < frames ? stamps.tailLeft : frames, from = STAMP_N - stamps.tailLeft;
         stampAddScaled(outL, stamps.tail[0] + from, 1.f, n);
         stampAddScaled(outR, stamps.tail[1] + from, 1.f, n);
+        for (int e = 0; e < 2; e++) stampAddScaled(outL + (e + 1) * TSF_SEND_STRIDE, stamps.tail[2 + e] + from, 1.f, n);
         stamps.tailLeft -= n;
     }
 }

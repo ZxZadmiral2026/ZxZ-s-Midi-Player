@@ -46,7 +46,7 @@ int main(void)
 			v->pitchOutputFactor = 1.0 / 440; v->pitchInputTimecents = 1200 * log2(440 * (chance(5) ? 1.0 : chance(30) ? rnd(2, 9) : rnd(0.05, 2.2))); v->pitchRatio = tsf_timecents2Secsd(v->pitchInputTimecents) * v->pitchOutputFactor;
 			v->noteGainDB = (float)rnd(-30, 0); v->noteGain = tsf_decibelsToGain(v->noteGainDB); if (trial % 4 == 3 && chance(20)) { v->noteGainDB = -120; v->noteGain = 0; } /* too quiet: silent */ float pan = chance(50) ? 0 : (float)rnd(-0.5, 0.5);
 			v->panFactorLeft = sqrtf(0.5f - pan); v->panFactorRight = sqrtf(0.5f + pan);
-			tsf_voice_envelope_setup(&v->ampenv, &r->ampenv, 60, 100, TSF_TRUE, 48000); tsf_voice_envelope_setup(&v->modenv, &r->modenv, 60, 100, TSF_FALSE, 48000);
+			tsf_voice_envelope_setup(&v->ampenv, &r->ampenv, 60, TSF_TRUE, 48000); tsf_voice_envelope_setup(&v->modenv, &r->modenv, 60, TSF_FALSE, 48000);
 			v->lowpass.QInv = (float)(1.0 / pow(10.0, rnd(0, 20) / 20)); float fc = r->initialFilterFc <= 13500 ? tsf_cents2Hertz((float)r->initialFilterFc) / 48000 : 1.0f;
 			v->lowpass.active = fc < 0.499f; if (v->lowpass.active) tsf_voice_lowpass_setup(&v->lowpass, fc);
 			tsf_voice_lfo_setup(&v->modlfo, (float)rnd(0, 0.02), rand() % 2000 - 1000, 48000); tsf_voice_lfo_setup(&v->viblfo, (float)rnd(0, 0.02), rand() % 2000 - 1000, 48000);

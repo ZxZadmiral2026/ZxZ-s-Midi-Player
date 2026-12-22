@@ -112,7 +112,7 @@ static int isSupportedCC(int cc) {
     switch (cc) {
     case 0: case 1: case 6: case 7: case 10: case 11:
     case 32: case 38: case 39: case 42: case 43:
-    case 64: case 66: case 71: case 74:
+    case 64: case 66: case 71: case 74: case 91: case 93:
     case 98: case 99: case 100: case 101:
     case 120: case 121: case 123:
         return 1;
@@ -530,6 +530,8 @@ static int parseMidiTrack(Song *song, MidiParseState *state, TrackReader *reader
             eventWriterAdd(&state->currentTrackEvents, tick, MIDI_EV_CC, channel, d1, d2);
         } else if (kind == 0xC0) {
             eventWriterAdd(&state->currentTrackEvents, tick, MIDI_EV_PROGRAM, channel, 0, d1);
+        } else if (kind == 0xD0) {
+            eventWriterAdd(&state->currentTrackEvents, tick, MIDI_EV_PRESSURE, channel, 0, d1);
         } else if (kind == 0xE0) {
             eventWriterAdd(&state->currentTrackEvents, tick, MIDI_EV_PITCH, channel, 0, d1 | (d2 << 7));
         }

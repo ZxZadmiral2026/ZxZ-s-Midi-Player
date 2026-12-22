@@ -4,9 +4,13 @@
 
 #include "audio_config.h"
 
+#define MIDI_CC_FULL (127.f * 128.f)
+#define MIDI_DEFAULT_VOLUME 100
+
 static void channelRecomputeGain(ChannelState *ch) {
-    float norm = ((float)ch->volume / 16383.f) * ((float)ch->expression / 16383.f);
-    ch->gain = norm * norm * norm;
+    /* squares, as the default modulators say. A channel nobody has set the volume of is at 0 dB. */
+    float norm = fminf((float)ch->volume / MIDI_CC_FULL, 1.f) * fminf((float)ch->expression / MIDI_CC_FULL, 1.f) * (127.f / MIDI_DEFAULT_VOLUME);
+    ch->gain = norm * norm;
     ch->gainDB = (ch->gain > 1e-6f) ? tsf_gainToDecibels(ch->gain) : -120.f;
 }
 
@@ -15,7 +19,20 @@ static void channelRecomputePan(ChannelState *ch) {
 }
 
 static void channelRecomputePitch(ChannelState *ch) {
-    ch->pitchSemis = (((float)ch->pitchWheel - 8192.f) / 8192.f) * ch->pitchRange + ch->tuningSemis;
+    ch->pitchSemis = (((float)ch->pitchWheel - 8192.f) / 8192.f) * ch->pitchRange + ch->fineTune + ch->coarseTune;
+}
+
+/* Depth of the vibrato in cents: the sound's own, and what mod wheel and channel pressure add. */
+static float channelVibrato(const ChannelState *ch, const struct tsf_region *rg) {
+    return (float)rg->vibLfoToPitch + rg->wheelToVib * (ch->modWheel / 128.f) + rg->pressureToVib * (ch->pressure / 128.f);
+}
+
+/* What a voice sends to reverb and chorus, for its envelope's sends */
+static uint16_t channelSends(const ChannelState *ch, const struct tsf_region *rg) {
+    if (!effects.applied) {
+        return 0;
+    }
+    return tsf_sends(0.001f * ((float)rg->reverbSend + rg->cc91ToReverb * (ch->reverb / 128.f)), 0.001f * ((float)rg->chorusSend + rg->cc93ToChorus * (ch->chorus / 128.f)));
 }
 
 static int resolvePresetForChannel(int channelIdx, const ChannelState *ch) {
@@ -41,9 +58,15 @@ static int resolvePresetForChannel(int channelIdx, const ChannelState *ch) {
         return (idx >= 0 && idx < audioEngine.numPresets) ? idx : -1;
     }
 
-    int bank = ch->bankSet ? (int)(ch->bank & 0x3FFF) : 0;
-    int idx = tsf_get_presetindex(audioEngine.soundFont, bank, ch->program);
-    if (idx < 0 && bank != 0) {
+    /* The MSB is the bank, as in GS. Only fonts that number their banks with both bytes have some above 128. */
+    int idx = -1, both = ch->bankMsb << 7 | ch->bankLsb;
+    if (both > 128) {
+        idx = tsf_get_presetindex(audioEngine.soundFont, both, ch->program);
+    }
+    if (idx < 0) {
+        idx = tsf_get_presetindex(audioEngine.soundFont, ch->bankMsb, ch->program);
+    }
+    if (idx < 0) {
         idx = tsf_get_presetindex(audioEngine.soundFont, 0, ch->program);
     }
     if (idx < 0) {
@@ -57,12 +80,10 @@ static int resolvePresetForChannel(int channelIdx, const ChannelState *ch) {
 
 static void channelResetControllers(int channelIdx, int resetPreset) {
     ChannelState *ch = &audioEngine.channels[channelIdx];
-    int keepProg = ch->program;
-    int keepBank = ch->bank;
-    int keepBankSet = ch->bankSet;
+    ChannelState before = *ch;
 
     memset(ch, 0, sizeof *ch);
-    ch->volume = 16383;
+    ch->volume = MIDI_DEFAULT_VOLUME << 7;
     ch->expression = 16383;
     ch->pan = 8192;
     ch->pitchWheel = 8192;
@@ -72,9 +93,19 @@ static void channelResetControllers(int channelIdx, int resetPreset) {
     ch->pitchRange = 2.f;
 
     if (!resetPreset) {
-        ch->program = (uint8_t)keepProg;
-        ch->bank = (uint16_t)keepBank;
-        ch->bankSet = (uint8_t)keepBankSet;
+        /* "reset all controllers" leaves these alone (MIDI RP-015) */
+        ch->program = before.program;
+        ch->bankMsb = before.bankMsb;
+        ch->bankLsb = before.bankLsb;
+        ch->volume = before.volume;
+        ch->pan = before.pan;
+        ch->reverb = before.reverb;
+        ch->chorus = before.chorus;
+        ch->cutoff = before.cutoff;
+        ch->resonance = before.resonance;
+        ch->pitchRange = before.pitchRange;
+        ch->fineTune = before.fineTune;
+        ch->coarseTune = before.coarseTune;
     }
     channelRecomputeGain(ch);
     channelRecomputePan(ch);
@@ -92,7 +123,7 @@ static void resetAllChannels(void) {
 static void clearAllChannelDirtyFlags(void) {
     for (int ch = 0; ch < 16; ch++) {
         ChannelState *c = &audioEngine.channels[ch];
-        c->dirtyGain = c->dirtyPan = c->dirtyPitch = c->dirtyFilter = 0;
+        c->dirtySends = c->dirtyGain = c->dirtyPan = c->dirtyPitch = c->dirtyFilter = c->dirtyVibrato = 0;
         c->dirtySustain = c->dirtySostenuto = 0;
         c->allNotesOff = c->allSoundOff = c->sostenutoLatch = 0;
     }
@@ -113,13 +144,13 @@ static void applyRpnDataEntry(ChannelState *ch, int channelIdx, int cc, int val,
             audioEngine.dirtyChannelMask |= (1 << channelIdx);
         }
     } else if (ch->rpn == 1) {
-        ch->tuningSemis = (float)(int)ch->tuningSemis + ((float)ch->dataEntry - 8192.f) / 8192.f;
+        ch->fineTune = ((float)ch->dataEntry - 8192.f) / 8192.f;
         if (live) {
             ch->dirtyPitch = 1;
             audioEngine.dirtyChannelMask |= (1 << channelIdx);
         }
     } else if (ch->rpn == 2 && cc == 6) {
-        ch->tuningSemis = ((float)val - 64.f) + (ch->tuningSemis - (float)(int)ch->tuningSemis);
+        ch->coarseTune = (float)val - 64.f;
         if (live) {
             ch->dirtyPitch = 1;
             audioEngine.dirtyChannelMask |= (1 << channelIdx);
@@ -130,24 +161,22 @@ static void applyRpnDataEntry(ChannelState *ch, int channelIdx, int cc, int val,
 static void applyChannelCC(ChannelState *ch, int channelIdx, int cc, int val, int live) {
     switch (cc) {
     case 0:
-        ch->bank = (uint16_t)(0x8000 | val);
-        ch->bankSet = 1;
+        ch->bankMsb = (uint8_t)val;
         break;
     case 32:
-        ch->bank = (uint16_t)((ch->bank & 0x8000 ? ((ch->bank & 0x7F) << 7) : 0) | val);
-        ch->bankSet = 1;
+        ch->bankLsb = (uint8_t)val;
         break;
     case 1:
         if (ch->modWheel != (uint8_t)val) {
             ch->modWheel = (uint8_t)val;
             if (live) {
-                ch->dirtyPitch = 1;
+                ch->dirtyVibrato = 1;
                 audioEngine.dirtyChannelMask |= (1 << channelIdx);
             }
         }
         break;
     case 7:
-        ch->volume = (uint16_t)(val == 127 ? 16383 : ((ch->volume & 0x7F) | (val << 7)));
+        ch->volume = (uint16_t)(val << 7);
         if (live) {
             ch->dirtyGain = 1;
             audioEngine.dirtyChannelMask |= (1 << channelIdx);
@@ -161,7 +190,7 @@ static void applyChannelCC(ChannelState *ch, int channelIdx, int cc, int val, in
         }
         break;
     case 11:
-        ch->expression = (uint16_t)(val == 127 ? 16383 : ((ch->expression & 0x7F) | (val << 7)));
+        ch->expression = (uint16_t)(val << 7);
         if (live) {
             ch->dirtyGain = 1;
             audioEngine.dirtyChannelMask |= (1 << channelIdx);
@@ -175,7 +204,7 @@ static void applyChannelCC(ChannelState *ch, int channelIdx, int cc, int val, in
         }
         break;
     case 10:
-        ch->pan = (uint16_t)(val == 127 ? 16383 : ((ch->pan & 0x7F) | (val << 7)));
+        ch->pan = (uint16_t)(val == 127 ? 16383 : val << 7);
         if (live) {
             ch->dirtyPan = 1;
             audioEngine.dirtyChannelMask |= (1 << channelIdx);
@@ -188,6 +217,18 @@ static void applyChannelCC(ChannelState *ch, int channelIdx, int cc, int val, in
             audioEngine.dirtyChannelMask |= (1 << channelIdx);
         }
         break;
+    case 91:
+    case 93: {
+        uint8_t *send = cc == 91 ? &ch->reverb : &ch->chorus;
+        if (*send != (uint8_t)val) {
+            *send = (uint8_t)val;
+            if (live) {
+                ch->dirtySends = 1;
+                audioEngine.dirtyChannelMask |= (1 << channelIdx);
+            }
+        }
+        break;
+    }
     case 101:
         ch->rpn = (uint16_t)(((ch->rpn == 0xFFFF ? 0 : ch->rpn) & 0x7F) | (val << 7));
         break;
@@ -257,7 +298,7 @@ static void applyChannelCC(ChannelState *ch, int channelIdx, int cc, int val, in
     case 121:
         channelResetControllers(channelIdx, 0);
         if (live) {
-            ch->dirtyGain = ch->dirtyPan = ch->dirtyPitch = ch->dirtyFilter = 1;
+            ch->dirtyGain = ch->dirtyPan = ch->dirtyPitch = ch->dirtyFilter = ch->dirtyVibrato = 1;
             ch->dirtySustain = ch->dirtySostenuto = 1;
             audioEngine.dirtyChannelMask |= (1 << channelIdx);
         }
@@ -293,6 +334,15 @@ static void applyChannelEvent(const MidiEvent *ev, int live) {
         }
         break;
     }
+    case MIDI_EV_PRESSURE:
+        if (ch->pressure != (uint8_t)(ev->value & 127)) {
+            ch->pressure = (uint8_t)(ev->value & 127);
+            if (live) {
+                ch->dirtyVibrato = 1;
+                audioEngine.dirtyChannelMask |= (1 << chIdx);
+            }
+        }
+        break;
     case MIDI_EV_CC:
         applyChannelCC(ch, chIdx, ev->cc, ev->value & 127, live);
         break;
@@ -338,9 +388,7 @@ static void applyMidiEventsUpTo(double limitSec) {
         }
     }
 
-    /* Recompute derived floats once per modified channel and apply gentle CC1 vibrato. */
-    double tSec = (double)audioEngine.sampleClock / RATE;
-    float vibratoLfo = sinf((float)(tSec * 6.283185307 * 5.5));
+    /* Recompute derived floats once per modified channel. */
     for (int chIdx = 0; chIdx < 16; chIdx++) {
         ChannelState *ch = &audioEngine.channels[chIdx];
         if (ch->dirtyGain) {
@@ -349,22 +397,25 @@ static void applyMidiEventsUpTo(double limitSec) {
         if (ch->dirtyPan) {
             channelRecomputePan(ch);
         }
-        if (ch->dirtyPitch || ch->modWheel > 0) {
+        if (ch->dirtyPitch) {
             channelRecomputePitch(ch);
-            if (ch->modWheel > 0) {
-                ch->pitchSemis += vibratoLfo * ((float)ch->modWheel / 127.f) * 0.5f;
-                ch->dirtyPitch = 1;
-                audioEngine.dirtyChannelMask |= (1 << chIdx);
-            }
         }
     }
 }
 
-static inline void mixMonoPanned(const float *mono, float *outL, float *outR, int frames, float panL, float panR) {
+static inline void mixMonoPanned(const float *mono, float *outL, float *outR, int frames, float panL, float panR, uint16_t sends) {
     for (int i = 0; i < frames; i++) {
         float m = mono[i];
         outL[i] += m * panL;
         outR[i] += m * panR;
+    }
+    if (sends) {
+        float reverb = tsf_send_reverb(sends), chorus = tsf_send_chorus(sends);
+        float *toReverb = outL + TSF_SEND_STRIDE, *toChorus = outL + 2 * TSF_SEND_STRIDE;
+        for (int i = 0; i < frames; i++) {
+            toReverb[i] += mono[i] * reverb;
+            toChorus[i] += mono[i] * chorus;
+        }
     }
 }
 
@@ -374,17 +425,7 @@ static void applyChannelGainToVoice(struct tsf_voice *voice, float baseGainDB, c
 }
 
 static void applyChannelPanToVoice(struct tsf_voice *voice, const VoiceTiming *vt, const ChannelState *ch) {
-    float newPan = vt->basePan + ch->panOffset;
-    if (newPan <= -0.5f) {
-        voice->panFactorLeft = 1.f;
-        voice->panFactorRight = 0.f;
-    } else if (newPan >= 0.5f) {
-        voice->panFactorLeft = 0.f;
-        voice->panFactorRight = 1.f;
-    } else {
-        voice->panFactorLeft = TSF_SQRTF(0.5f - newPan);
-        voice->panFactorRight = TSF_SQRTF(0.5f + newPan);
-    }
+    tsf_pan_factors(vt->basePan + ch->panOffset, &voice->panFactorLeft, &voice->panFactorRight);
 }
 
 /* Everything a channel may change while a voice stays merged with others (see audio_loops.h), so not the filter. */
@@ -394,6 +435,9 @@ static void applyChannelChangesToVoice(struct tsf_voice *voice, const VoiceTimin
     }
     if (ch->dirtyPan) {
         applyChannelPanToVoice(voice, vt, ch);
+    }
+    if (ch->dirtySends) {
+        voice->ampenv.sends = channelSends(ch, voice->region);
     }
     if (ch->dirtyPitch) {
         voice->pitchInputTimecents = vt->basePitchTC + ch->pitchSemis * 100.0;

@@ -19,6 +19,7 @@
 #include <sched.h>
 #endif
 #include "audio_config.h"
+#include "effects.h"
 #include "audio_midi.h"
 #include "audio_pool.h"
 #include "stamp.h"
@@ -100,6 +101,7 @@ static void seekAudioTo(double targetSec) {
     memset(audioEngine.tailLen, 0, sizeof audioEngine.tailLen);
     memset(audioEngine.tailL, 0, sizeof audioEngine.tailL);
     memset(audioEngine.tailR, 0, sizeof audioEngine.tailR);
+    memset(audioEngine.tailSends, 0, sizeof audioEngine.tailSends);
     flushOutputRing();
 }
 
@@ -391,6 +393,10 @@ static void audioInitCore(int numWorkers) {
     }
 
     stampInit();
+    const char *effectsEnv = SDL_getenv("APLUS_EFFECTS");
+    if (effectsEnv && !atoi(effectsEnv)) {
+        effectsEnabled = 0;
+    }
     for (unsigned i = 0; i < NSTAMP; i++) {
         audioEngine.stamps[i].pos = -1.0;
     }

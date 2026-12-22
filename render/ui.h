@@ -29,6 +29,7 @@ typedef enum {
     NOTICE_SILENT_NOTES,
     NOTICE_DIM,
     NOTICE_STAMPS,
+    NOTICE_EFFECTS,
     NOTICE_DRUMS,
     NOTICE_COLOR
 } Notice;
@@ -347,6 +348,10 @@ static void handleKeyEvent(AppState *app, const SDL_KeyboardEvent *ev) {
     case SDLK_k:
         stampsEnabled = !stampsEnabled;
         showNotice(app, NOTICE_STAMPS);
+        break;
+    case SDLK_e:
+        effectsEnabled = !effectsEnabled;
+        showNotice(app, NOTICE_EFFECTS);
         break;
     case SDLK_l:
         voicesBoxBegin(&app->voicesBox);
@@ -770,6 +775,9 @@ static void drawStats(const AppState *app, int uiScale, int barH) {
     case NOTICE_STAMPS:
         snprintf(line, size, "stamps %s", stampsEnabled ? "on" : "off");
         break;
+    case NOTICE_EFFECTS:
+        snprintf(line, size, "reverb and chorus %s", effectsEnabled ? "on" : "off");
+        break;
     case NOTICE_DIM:
         snprintf(line, size, "dim silent notes %s", dimSilentNotes ? "on" : "off");
         break;
@@ -805,7 +813,8 @@ static int drawHelpBox(int uiScale, int y) {
         "Play piano: Z S X D C V G B H N J M ,",
         "PageUp/PageDown  octave   or click keys",
         "; '  silent-note limit     P  drums",
-        "I  dim silent notes     L  voices per key (pool = 128 x)     K  stamps on/off"
+        "I  dim silent notes     L  voices per key (pool = 128 x)     K  stamps on/off",
+        "E  reverb and chorus on/off"
     };
     const int numLines = (int)(sizeof HELP_LINES / sizeof HELP_LINES[0]);
     int w = 0;
